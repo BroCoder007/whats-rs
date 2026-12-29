@@ -17,11 +17,11 @@ pub(super) fn command(w: &Worker<'_>, cmd: Command) -> crate::archive::Result<Op
             if let Some(parent) = target.parent() {
                 remember_folder(parent);
             }
-            Some(match save_copy(&source, &target) {
-                Ok(()) => Event::Info(
+            Some(match save_as(&source, &target, &name) {
+                Ok(saved) => Event::Info(
                     gettext(locale, "Saved {}").replacen(
                         "{}",
-                        &target
+                        &saved
                             .file_name()
                             .map_or_else(|| name.into(), |name| name.to_string_lossy()),
                         1,
@@ -231,6 +231,26 @@ pub(super) fn open_file(path: &Path) -> io::Result<File> {
     File::open(path)
 }
 
+/// `typed` with the extension of the attachment `name`, if it has none.
+fn missing_extension(typed: &Path, name: &str) -> Option<String> {
+    let typed = typed.file_name()?.to_str()?;
+    let extension = Path::new(name).extension()?.to_str()?;
+    (!typed.contains('.')).then(|| format!("{typed}.{extension}"))
+}
+
+fn save_as(source: &Path, target: &Path, name: &str) -> io::Result<PathBuf> {
+    // The Windows dialog returns the typed name without adding an extension.
+    if cfg!(windows)
+        && let Some(named) = missing_extension(target, name)
+        && let Some(folder) = target.parent()
+    {
+        // It only asked about replacing the typed name, so never replace this one.
+        return save_album_copy(source, folder, &named);
+    }
+    save_copy(source, target)?;
+    Ok(target.to_path_buf())
+}
+
 fn save_copy(source: &Path, target: &Path) -> io::Result<()> {
     let mut input = open_file(source)?;
     match plain_metadata(target) {
@@ -403,6 +423,42 @@ mod tests {
         save_copy(&source, &source).unwrap();
         assert_eq!(fs::read(source).unwrap(), b"synthetic");
         assert_eq!(fs::read(link).unwrap(), b"synthetic");
+    }
+
+    #[test]
+    fn a_typed_name_without_an_extension_gets_the_one_of_the_attachment() {
+        let named =
+            |typed: &str, name: &str| missing_extension(&Path::new("dir").join(typed), name);
+        assert_eq!(named("test", "photo.jpg").as_deref(), Some("test.jpg"));
+        assert_eq!(named("日本語", "a.b.pdf").as_deref(), Some("日本語.pdf"));
+        for kept in ["test.jpg", "test.png", "trip.2026", "a.tar.gz", ".env"] {
+            assert_eq!(named(kept, "photo.jpg"), None, "{kept}");
+        }
+        assert_eq!(named("test", "README"), None);
+    }
+
+    #[test]
+    fn save_as_keeps_the_extension_only_on_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        fs::write(&source, b"synthetic").unwrap();
+        let saved = save_as(&source, &dir.path().join("test"), "photo.jpg").unwrap();
+        let expected = if cfg!(windows) { "test.jpg" } else { "test" };
+        assert_eq!(saved, dir.path().join(expected));
+        assert_eq!(fs::read(saved).unwrap(), b"synthetic");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn save_as_does_not_replace_a_file_the_dialog_did_not_ask_about() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        fs::write(&source, b"synthetic").unwrap();
+        let existing = dir.path().join("test.jpg");
+        fs::write(&existing, b"other").unwrap();
+        let saved = save_as(&source, &dir.path().join("test"), "photo.jpg").unwrap();
+        assert_eq!(saved, dir.path().join("test (2).jpg"));
+        assert_eq!(fs::read(existing).unwrap(), b"other");
     }
 
     #[test]
