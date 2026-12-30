@@ -194,6 +194,7 @@ export function textPoll(content: WAMessageContent | null | undefined): Poll | u
 }
 
 function convert(content: WAMessageContent | null | undefined, depth: number): Body | undefined {
+  if (depth >= 8) return { kind: 'unsupported', text: '' };
   const m = normalizeMessageContent(content);
   if (!m) return undefined;
   if (typeof m.conversation === 'string') return { kind: 'text', text: m.conversation };

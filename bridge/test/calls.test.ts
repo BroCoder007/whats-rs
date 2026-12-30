@@ -646,6 +646,10 @@ test('device parsing and media arguments target the chosen inputs', () => {
   assert.ok(videoCaptureArgs(PLAN).includes('video=HP Camera'));
   assert.ok(videoCaptureArgs(PLAN).includes('pipe:1'));
   assert.ok(playbackArgs().includes('-nodisp') && playbackArgs().includes('mono'));
+  assert.deepEqual(
+    playbackArgs().slice(playbackArgs().indexOf('-protocol_whitelist'), playbackArgs().indexOf('-protocol_whitelist') + 2),
+    ['-protocol_whitelist', 'file,pipe'],
+  );
   assert.ok(remoteVideoArgs(PLAN).includes('mjpeg') && !remoteVideoArgs(PLAN).includes('nobuffer'));
   assert.ok(previewEncodeArgs().includes('rawvideo') && previewEncodeArgs().includes('mjpeg'));
   assert.throws(() => videoCaptureArgs({ ...PLAN, video: undefined }), /camera/);
