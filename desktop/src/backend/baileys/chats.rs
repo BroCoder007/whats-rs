@@ -758,6 +758,9 @@ pub(super) fn persist_flags(
     }
     if patch["pinned"].is_boolean() {
         archive.set_pinned_at(&chat.id, chat.pinned, at)?;
+        if let Some(pinned_at) = patch["pinnedAt"].as_i64() {
+            archive.set_pin_time(&chat.id, pinned_at)?;
+        }
     }
     Ok(())
 }

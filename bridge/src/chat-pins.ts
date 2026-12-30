@@ -1,23 +1,24 @@
 import { decodePatches, decodeSyncdSnapshot, extractSyncdPatches, getBinaryNodeChild, newLTHashState, proto, S_WHATSAPP_NET } from 'baileys';
 import type { WASocket } from 'baileys';
+import { num } from './convert.ts';
 
 /** The app-state collection WhatsApp keeps chat pins in. */
 const COLLECTION = 'regular_low';
 const REMOVE = proto.SyncdMutation.SyncdOperation.REMOVE;
 
 /**
- * Chats currently pinned in WhatsApp, read from the start of the collection.
+ * Chats currently pinned in WhatsApp and when each was pinned, read from the start of the collection.
  * Nothing is stored or emitted: `resyncAppState` would also replay every old
  * read, archive and star action in it over the current inbox.
  */
-export async function readPinnedChats(sock: WASocket, options: Parameters<typeof extractSyncdPatches>[1]): Promise<string[]> {
+export async function readPinnedChats(sock: WASocket, options: Parameters<typeof extractSyncdPatches>[1]): Promise<Map<string, number>> {
   const key = async (id: string) => (await sock.authState.keys.get('app-state-sync-key', [id]))[id];
   const host = sock.getMediaHost?.();
-  const pinned = new Set<string>();
+  const pinned = new Map<string, number>();
   const apply = (mutations: Awaited<ReturnType<typeof decodePatches>>['mutationMap']) => {
     for (const { index: [type, chat], syncAction, operation } of Object.values(mutations)) {
       if (type !== 'pin_v1' || !chat) continue;
-      if (operation !== REMOVE && syncAction.value?.pinAction?.pinned) pinned.add(chat);
+      if (operation !== REMOVE && syncAction.value?.pinAction?.pinned) pinned.set(chat, num(syncAction.value.timestamp) || 1);
       else pinned.delete(chat);
     }
   };
@@ -47,5 +48,5 @@ export async function readPinnedChats(sock: WASocket, options: Parameters<typeof
     more = page.hasMorePatches;
     if (more && state.version <= before) throw new Error('WhatsApp chat settings did not advance');
   }
-  return [...pinned];
+  return pinned;
 }

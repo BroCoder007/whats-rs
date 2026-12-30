@@ -24,7 +24,7 @@ import { checkNumber, contactContent, savePerson } from './contacts.ts';
 import { browseCommunities, editGroup, groupAccess, groupCall, GroupFailure, groupId, groupLink, groupSnapshot, inspectCommunitySubgroup, inviteCode, invitePreview, memberIds, originalGroupInvite, privateGroupInvite, privateInviteAddress, supportsCommunityJoin } from './groups.ts';
 import { gifToMp4, listCallDevices, waveform } from './media.ts';
 import { actionableContent, interactiveButtons } from './interactive.ts';
-import { album, body, forwarded, hasEveryoneToken, mentions, message, messageEphemeral, muteSeconds, num, preview, status, stickerSound, textPoll, viewOnce } from './convert.ts';
+import { album, body, forwarded, hasEveryoneToken, mentions, message, messageEphemeral, muteSeconds, num, pinMillis, preview, status, stickerSound, textPoll, viewOnce } from './convert.ts';
 import { isMotionPhoto, motionChild } from './motion.ts';
 import { log, waLogger } from './log.ts';
 import { previewProxyAgent } from './preview-proxy.ts';
@@ -780,6 +780,7 @@ export class WhatsApp {
       const has = (key: 'pinned' | 'muteEndTime' | 'ephemeralExpiration') => Object.hasOwn(c, key) && c[key] !== undefined;
       if (has('pinned')) {
         chat.pinned = !!c.pinned;
+        if (c.pinned) chat.pinnedAt = pinMillis(c.pinned);
         if (!full) this.#livePins.add(chat.id);
       }
       if (has('muteEndTime')) chat.mutedUntil = muteSeconds(c.muteEndTime as never);
@@ -1784,13 +1785,14 @@ export class WhatsApp {
     this.#readingPins = sock;
     try {
       const pinned = await readPinnedChats(sock, this.#mediaDownloadOptions() as RequestInit);
-      const numbers = await sock.signalRepository.lidMapping.getPNsForLIDs(pinned.filter(id => isLidUser(id)));
+      const numbers = await sock.signalRepository.lidMapping.getPNsForLIDs([...pinned.keys()].filter(id => isLidUser(id)));
       if (this.#sock !== sock || this.#rejectedSocket === sock || this.#closing) return;
       this.#commit(() => {
         for (const { lid, pn } of numbers ?? []) this.#learn(lid, pn);
         // A LID that matches no number and no messages would only add a nameless second chat.
-        const chats = pinned.map(this.id).filter(id => !this.#livePins.has(id) && (!isLidUser(id) || this.#store.lastRaw(id).length));
-        this.#chats(chats.map(id => ({ id, pinned: 1 })), false);
+        const chats = [...pinned].map(([jid, at]) => ({ id: this.id(jid), pinned: at }))
+          .filter(({ id }) => !this.#livePins.has(id) && (!isLidUser(id) || this.#store.lastRaw(id).length));
+        this.#chats(chats, false);
         this.#store.setDone(task);
       });
     } finally {

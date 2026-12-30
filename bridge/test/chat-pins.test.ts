@@ -71,11 +71,13 @@ const settle = () => new Promise(r => setTimeout(r, 50));
 const synced = async () => { creds.accountSyncCounter = 1; ev.emit('creds.update', { accountSyncCounter: 1 }); await settle() };
 const reopen = async () => { ev.emit('connection.update', { connection: 'open' }); await settle() };
 
-async function patches(...changes: [ChatModification, string][]) {
+async function patches(...changes: [ChatModification, string, number?][]) {
   let state = newLTHashState();
   const out: proto.ISyncdPatch[] = [];
-  for (const [change, chat] of changes) {
-    const encoded = await encodeSyncdPatch(chatModificationToAppPatch(change, chat), KEY_ID, state, async () => KEY);
+  for (const [change, chat, at] of changes) {
+    const patch = chatModificationToAppPatch(change, chat);
+    if (at) patch.syncAction.timestamp = at;
+    const encoded = await encodeSyncdPatch(patch, KEY_ID, state, async () => KEY);
     state = encoded.state;
     out.push({ ...encoded.patch, version: { version: state.version } });
   }
@@ -120,6 +122,18 @@ test('history that does not mention mute or the message timer leaves both on', (
 
   ev.emit('chats.update', [{ id: GROUP, muteEndTime: null, ephemeralExpiration: null }] as any);
   assert.deepEqual([last('mutedUntil'), last('disappearing')], [0, 0], 'turning them off still works');
+});
+
+test('every way a pin arrives carries the time it was pinned, in milliseconds', async () => {
+  const pinnedAt = (id: string) => chats().filter(c => c.id === id).at(-1)?.pinnedAt;
+  history(conversation(GROUP, { pinned: 1_600_000_000 }));
+  pin(PN, true, false);
+  pages.push(page({ patches: await patches([{ pin: true }, '15550000002@s.whatsapp.net', 1_500_000_000_000]) }));
+  await synced();
+  assert.deepEqual([GROUP, PN, '15550000002@s.whatsapp.net'].map(pinnedAt), [1_600_000_000_000, 1_700_000_000_000, 1_500_000_000_000]);
+
+  pin(PN, false, false);
+  assert.equal(pinnedAt(PN), undefined);
 });
 
 test('an unpin still arrives, on its own, in history, and merged into a history row', () => {
@@ -221,13 +235,13 @@ test('a chat unpinned while the pins are being read stays unpinned', async () =>
 test('a snapshot and later pages give the current pins and nothing else', async () => {
   const lastMessages = [{ key: { remoteJid: PN, id: 'M1', fromMe: false }, messageTimestamp: 1_700_000_000 }];
   const saved = await patches(
-    [{ pin: true }, GROUP], [{ pin: true }, PN],
+    [{ pin: true }, GROUP, 1_600_000_000_000], [{ pin: true }, PN],
     [{ archive: true, lastMessages }, PN], [{ markRead: false, lastMessages }, PN],
     [{ pin: false }, PN],
   );
   pages.push(page({ snapshot: await snapshot(4, saved.slice(0, 4)), more: true }), page({ patches: saved.slice(4) }));
   await synced();
-  assert.deepEqual(chats(), [{ id: GROUP, pinned: true }]);
+  assert.deepEqual(chats(), [{ id: GROUP, pinned: true, pinnedAt: 1_600_000_000_000 }]);
   const asked = queries.map(q => ((q.content as BinaryNode[])[0]!.content as BinaryNode[])[0]!.attrs);
   assert.deepEqual(asked, [
     { name: 'regular_low', version: '0', return_snapshot: 'true' },

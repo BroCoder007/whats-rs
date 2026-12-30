@@ -1295,6 +1295,16 @@ impl Archive {
         Ok(())
     }
 
+    /// When a pinned chat was pinned in WhatsApp, which orders the pins. The
+    /// version above stays the arrival time, as phone clocks may disagree.
+    pub fn set_pin_time(&self, id: &str, pinned_at: i64) -> Result<()> {
+        self.connection.execute(
+            "UPDATE chats SET pinned_at = ?2 WHERE id = ?1 AND pinned",
+            params![id, pinned_at],
+        )?;
+        Ok(())
+    }
+
     pub fn set_muted(&self, id: &str, until: Option<i64>) -> Result<()> {
         self.set_muted_at(id, until, jiff::Timestamp::now().as_millisecond())
     }
@@ -5786,6 +5796,7 @@ pub(crate) mod tests {
             archive.ensure_chat(id, "Fixture").unwrap();
             archive.set_muted_at(id, Some(0), 200).unwrap();
             archive.set_pinned_at(id, true, 200).unwrap();
+            archive.set_pin_time(id, 150).unwrap();
         }
         let archive = Archive::open_with_key(&path, &key).unwrap();
         archive.set_muted_at(id, None, 100).unwrap();
@@ -5797,7 +5808,7 @@ pub(crate) mod tests {
         assert_eq!(chat.name, "History name");
         assert_eq!(chat.muted_until, Some(0));
         assert!(chat.pinned);
-        assert_eq!(chat.pinned_at, 200);
+        assert_eq!(chat.pinned_at, 150);
         archive.set_muted_at(id, None, 300).unwrap();
         archive.set_pinned_at(id, false, 300).unwrap();
         let chat = archive.chat(id).unwrap().unwrap();
