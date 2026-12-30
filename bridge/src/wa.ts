@@ -24,7 +24,7 @@ import { checkNumber, contactContent, savePerson } from './contacts.ts';
 import { browseCommunities, editGroup, groupAccess, groupCall, GroupFailure, groupId, groupLink, groupSnapshot, inspectCommunitySubgroup, inviteCode, invitePreview, memberIds, originalGroupInvite, privateGroupInvite, privateInviteAddress, supportsCommunityJoin } from './groups.ts';
 import { gifToMp4, listCallDevices, waveform } from './media.ts';
 import { actionableContent, interactiveButtons } from './interactive.ts';
-import { album, body, forwarded, hasEveryoneToken, mentions, message, messageEphemeral, muteSeconds, num, pinMillis, preview, status, stickerSound, textPoll, viewOnce } from './convert.ts';
+import { album, body, forwarded, hasEveryoneToken, mentions, message, messageEphemeral, muteSeconds, num, pinMillis, preview, scheduledPlaceholder, status, stickerSound, textPoll, viewOnce } from './convert.ts';
 import { hdChild } from './hd.ts';
 import { isMotionPhoto, motionChild } from './motion.ts';
 import { lidAliasesFromKeys, readLidAliasesFromSqlite, type LidAliasPair, type LidMappingKeys } from './lid-aliases.ts';
@@ -39,6 +39,7 @@ import { STATUS_CHAT, statusAudience, statusHistory, statusSender, statusStory, 
 import { stickerPackContent, stickerPackFiles } from './sticker-packs.ts';
 import { stickerFavoritePatch, stickerFavoriteSync, stickerRecentRemovedSync } from './sticker-favorites.ts';
 import { parseAbProps, parseDisappearingMode } from './startup.ts';
+import { createScheduledMessageCache } from './scheduled-cache.ts';
 import { Store, type SendAttempt } from './store.ts';
 
 type Auth = Awaited<ReturnType<typeof useSqliteAuthState>>;
@@ -210,6 +211,8 @@ export class WhatsApp {
   #communitySubgroupJoins = new WeakMap<WASocket, Set<string>>();
   /** Last reaction state emitted per chat/message/sender, so buffered copies and own-send echoes do not repeat events. */
   #reactions = new Map<string, string>();
+  /** Hidden scheduled placeholders (and unscheduled ids), so their later delete leaves no visible frame. */
+  #hiddenScheduled = new Map<string, number>();
   #photoCache?: { entries: Record<string, PhotoCacheEntry> };
   #photoGen = 0;
   #photoInflight = new Map<string, Promise<{ path: string | null }>>();
@@ -415,7 +418,7 @@ export class WhatsApp {
   /** Reactions attached to messages (event-buffer absorption, history sync, group history imports). */
   #embeddedReactions(messages: WAMessage[], sock: WASocket, includeReactionMessages: boolean) {
     for (const m of messages) {
-      if (!m.key) continue;
+      if (!m.key || scheduledPlaceholder(m.message)) continue;
       for (const reaction of m.reactions ?? []) {
         this.#recordReaction(m.key, reaction.key, reaction.text, sock);
       }
@@ -448,12 +451,46 @@ export class WhatsApp {
     this.#flush();
   }
 
+  #rememberHiddenScheduled(chat: string, id: string) {
+    const key = JSON.stringify([chat, id]);
+    if (this.#hiddenScheduled.size >= 4096) {
+      const now = Date.now();
+      for (const [known, at] of this.#hiddenScheduled) {
+        if (now - at > 32 * 24 * 60 * 60_000 || this.#hiddenScheduled.size >= 4096) {
+          this.#hiddenScheduled.delete(known);
+        }
+      }
+    }
+    this.#hiddenScheduled.delete(key);
+    this.#hiddenScheduled.set(key, Date.now());
+  }
+
+  #consumeHiddenScheduled(chat: string, id: string): boolean {
+    const key = JSON.stringify([chat, id]);
+    const at = this.#hiddenScheduled.get(key);
+    if (at === undefined) return false;
+    this.#hiddenScheduled.delete(key);
+    return Date.now() - at <= 32 * 24 * 60 * 60_000;
+  }
+
   #take(messages: WAMessage[], origin: 'live' | 'offline' | 'history' = 'live'): Message[] {
     const out: Message[] = [];
     const posts: NonNullable<ReturnType<typeof statusStory>>[] = [];
     const calls: NonNullable<ReturnType<typeof callHistoryMessage>>[] = [];
     const own = new Set(this.#sock ? this.#groupOwnIds(this.#sock).map(this.id) : []);
     for (let m of messages) {
+      if (scheduledPlaceholder(m.message)) {
+        const chat = this.#chatOf(m.key);
+        const old = chat && m.key.id ? this.#raw(chat, m.key.id) : undefined;
+        if (chat && m.key.id && (!old || scheduledPlaceholder(old.message))) this.#rememberHiddenScheduled(chat, m.key.id);
+        continue;
+      }
+      const protocol = normalizeMessageContent(m.message)?.protocolMessage;
+      if (protocol?.type === proto.Message.ProtocolMessage.Type.MESSAGE_UNSCHEDULE) {
+        const chat = this.#chatOf(m.key);
+        if (chat && protocol.key?.id) this.#rememberHiddenScheduled(chat, protocol.key.id);
+        continue;
+      }
       if (m.key.remoteJid === STATUS_CHAT) {
         const revoke = normalizeMessageContent(m.message)?.protocolMessage;
         if (revoke?.type === proto.Message.ProtocolMessage.Type.REVOKE && revoke.key?.id) {
@@ -542,6 +579,7 @@ export class WhatsApp {
         this.#store.push({ event: 'chats', chats: [{ id: chat, name: business }] });
       }
       if (!chat || !dto) continue;
+      this.#hiddenScheduled.delete(JSON.stringify([chat, dto.id]));
       const now = Math.floor(Date.now() / 1000);
       if (!this.#scheduleMessage(chat, dto.id, dto.ephemeral, now)) continue;
       const expiresAt = this.#store.deadline(chat, dto.id);
@@ -814,6 +852,10 @@ export class WhatsApp {
     const out: Chat[] = [];
     for (const c of chats) {
       if (!c.id || isJidBroadcast(c.id) || isJidNewsletter(c.id)) continue;
+      // Baileys emits the placeholder's chat update so its later reveal has a
+      // chat row; do not create or move the visible chat before that reveal.
+      const attached = (c as { messages?: { message?: proto.IMessage | null }[] }).messages;
+      if (attached?.length && attached.every(item => scheduledPlaceholder(item?.message))) continue;
       if (!isJidGroup(c.id)) {
         const isLid = isLidUser(c.id);
         this.#learn(isLid ? c.id : c.lidJid ?? c.id, c.pnJid ?? (isLid ? undefined : c.id));
@@ -1097,6 +1139,7 @@ export class WhatsApp {
       // Baileys run them too duplicated the blocklist and privacy reads.
       fireInitQueries: false,
       recentMessageCache: undefined,
+      scheduledMessageCache: createScheduledMessageCache(this.#store),
       cachedGroupMetadata: async jid => this.#groups.get(jid),
       getMessage: async key => this.#scopedRaw(key.remoteJid, key.id)?.message ?? undefined,
       ...(proxy ? { agent: proxy, fetchAgent: proxy, options: { agent: proxy } } : {}),
@@ -1256,6 +1299,7 @@ export class WhatsApp {
         this.#backfillPins(sock).catch(e => log('warn', 'reading pinned chats', e));
         this.#backfillMotion(sock).catch(e => log('warn', 'recovering motion photos', e));
         this.#backfillHd(sock).catch(e => log('warn', 'removing duplicate HD copies', e));
+        this.#backfillScheduled(sock).catch(e => log('warn', 'removing hidden scheduled placeholders', e));
       } else if (u.connection === 'close') {
         this.#clearLinkPreviews();
         this.#observedChatLocks.clear();
@@ -1475,9 +1519,15 @@ export class WhatsApp {
           if (messages.length) this.#store.push({ event: 'messages', messages, origin: 'offline' });
           this.#publishPolls([{ ...old, ...update, key } as WAMessage]);
         } else if (update.message === null) {
-          this.#markDeleted(chat, key.id);
-          const revoked = update.messageStubType === proto.WebMessageInfo.StubType.REVOKE;
-          this.#store.push({ event: 'delete', chat, id: key.id, ...(revoked ? { reason: 'revoke' as const } : {}) });
+          if (this.#consumeHiddenScheduled(chat, key.id)) {
+            // The placeholder was never shown; drop any legacy cached copy quietly.
+            const raw = this.#raw(chat, key.id);
+            if (raw && scheduledPlaceholder(raw.message)) this.#store.dropMessage(chat, key.id);
+          } else {
+            this.#markDeleted(chat, key.id);
+            const revoked = update.messageStubType === proto.WebMessageInfo.StubType.REVOKE;
+            this.#store.push({ event: 'delete', chat, id: key.id, ...(revoked ? { reason: 'revoke' as const } : {}) });
+          }
         } else if (update.keepInChat) {
           const old = this.#raw(chat, key.id);
           if (old) {
@@ -1913,6 +1963,32 @@ export class WhatsApp {
           }
         }
         if (parents.length) this.#store.push({ event: 'messages', messages: parents, origin: 'history' });
+      });
+      cursor = page.at(-1)!;
+      await new Promise(resolve => setImmediate(resolve));
+    }
+  }
+
+  /** Remove stored scheduled-message placeholders that earlier versions showed as unsupported. */
+  async #backfillScheduled(sock: WASocket) {
+    const task = 'scheduled-messages-v1';
+    if (this.#store.isDone(task)) return;
+    for (let cursor = { chat: '', id: '' }; this.#sock === sock && !this.#closing;) {
+      const page = this.#store.rawAfter(cursor.chat, cursor.id, 100);
+      if (!page.length) {
+        this.#store.setDone(task);
+        return;
+      }
+      this.#commit(() => {
+        for (const { chat, id, body: bytes } of page) {
+          if (!(isPnUser(chat) || isLidUser(chat) || isJidGroup(chat))) continue;
+          const m = proto.WebMessageInfo.decode(bytes) as WAMessage;
+          if (m.key.id !== id || !m.key.remoteJid || this.id(m.key.remoteJid) !== this.id(chat)) continue;
+          if (!scheduledPlaceholder(m.message)) continue;
+          const canonical = this.id(chat);
+          this.#store.dropMessage(chat, id);
+          this.#store.push({ event: 'delete', chat: canonical, id });
+        }
       });
       cursor = page.at(-1)!;
       await new Promise(resolve => setImmediate(resolve));

@@ -74,7 +74,11 @@ export class Store {
         fingerprint TEXT NOT NULL, ts INTEGER NOT NULL, state TEXT NOT NULL, error TEXT,
         secret TEXT, result TEXT,
         PRIMARY KEY (account, chat, client_id), UNIQUE (account, chat, wire_id)
-      ) WITHOUT ROWID;`);
+      ) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS scheduled_cache (
+        cache_key TEXT PRIMARY KEY, value TEXT NOT NULL, expires_at INTEGER NOT NULL
+      ) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS scheduled_cache_expiry ON scheduled_cache(expires_at);`);
     // Existing stores opened by an earlier bridge keep their attempts.
     const attemptColumns = new Set((this.#db.prepare('PRAGMA table_info(send_attempts)').all() as { name: string }[]).map(row => row.name));
     if (!attemptColumns.has('secret')) this.#db.exec('ALTER TABLE send_attempts ADD COLUMN secret TEXT');
@@ -449,6 +453,36 @@ export class Store {
   }
   alias(lid: string): string | undefined { return (this.#getAlias.get(lid) as { pn: string } | undefined)?.pn }
 
-  wipe() { this.#db.exec("DELETE FROM outbox; DELETE FROM deadlines; DELETE FROM expired_messages; DELETE FROM blocked_quotes; DELETE FROM poll_votes; DELETE FROM raw; DELETE FROM raw_stars; DELETE FROM cleared_messages; DELETE FROM alias; DELETE FROM expiry; DELETE FROM members; DELETE FROM done WHERE task <> 'favorites-session-open'; DELETE FROM chat_locks; DELETE FROM favorite_chats; DELETE FROM send_attempts; DELETE FROM motion_children; DELETE FROM motion_removed;") }
+  /** Persisted Baileys scheduled-message state, kept out of plain logs and raw content. */
+  getScheduledCache(key: string, now: number): string | undefined {
+    const row = this.#db.prepare('SELECT value, expires_at FROM scheduled_cache WHERE cache_key = ?')
+      .get(key) as { value: string; expires_at: number } | undefined;
+    if (!row) return undefined;
+    if (row.expires_at <= now) {
+      this.deleteScheduledCache(key);
+      return undefined;
+    }
+    return row.value;
+  }
+  setScheduledCache(key: string, value: string, expiresAt: number, now: number, maxRows: number) {
+    this.transaction(() => {
+      this.#db.prepare('DELETE FROM scheduled_cache WHERE expires_at <= ?').run(now);
+      this.#db.prepare(`INSERT INTO scheduled_cache VALUES (?, ?, ?)
+        ON CONFLICT(cache_key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at`)
+        .run(key, value, expiresAt);
+      const { count } = this.#db.prepare('SELECT count(*) AS count FROM scheduled_cache').get() as { count: number };
+      if (count > maxRows) {
+        this.#db.prepare(`DELETE FROM scheduled_cache WHERE cache_key IN
+          (SELECT cache_key FROM scheduled_cache ORDER BY expires_at ASC, cache_key ASC LIMIT ?)`)
+          .run(count - maxRows);
+      }
+    });
+  }
+  deleteScheduledCache(key: string) {
+    this.#db.prepare('DELETE FROM scheduled_cache WHERE cache_key = ?').run(key);
+  }
+  clearScheduledCache() { this.#db.exec('DELETE FROM scheduled_cache'); }
+
+  wipe() { this.#db.exec("DELETE FROM outbox; DELETE FROM deadlines; DELETE FROM expired_messages; DELETE FROM blocked_quotes; DELETE FROM poll_votes; DELETE FROM raw; DELETE FROM raw_stars; DELETE FROM cleared_messages; DELETE FROM alias; DELETE FROM expiry; DELETE FROM members; DELETE FROM done WHERE task <> 'favorites-session-open'; DELETE FROM chat_locks; DELETE FROM favorite_chats; DELETE FROM send_attempts; DELETE FROM motion_children; DELETE FROM motion_removed; DELETE FROM scheduled_cache;") }
   close() { this.#db.close() }
 }
