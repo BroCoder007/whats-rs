@@ -25,6 +25,7 @@ import { browseCommunities, editGroup, groupAccess, groupCall, GroupFailure, gro
 import { gifToMp4, listCallDevices, waveform } from './media.ts';
 import { actionableContent, interactiveButtons } from './interactive.ts';
 import { album, body, forwarded, hasEveryoneToken, mentions, message, messageEphemeral, muteSeconds, num, pinMillis, preview, status, stickerSound, textPoll, viewOnce } from './convert.ts';
+import { hdChild } from './hd.ts';
 import { isMotionPhoto, motionChild } from './motion.ts';
 import { log, waLogger } from './log.ts';
 import { previewProxyAgent } from './preview-proxy.ts';
@@ -450,6 +451,7 @@ export class WhatsApp {
         if (chat && m.key.id) this.#rememberMotionChild(chat, m, motion);
         continue;
       }
+      if (hdChild(m.message)) continue;
       const attempt = chat && m.key.fromMe && m.key.id && this.#clientAttempt(this.#sock, chat, m.key.id);
       const seen = chat && attempt ? this.#receipts(chat, m) : undefined;
       // A local append can carry the content before delivery. A matching
@@ -1195,6 +1197,7 @@ export class WhatsApp {
         this.#backfillExpiry(sock).catch(e => log('warn', 'recovering message expiry', e));
         this.#backfillPins(sock).catch(e => log('warn', 'reading pinned chats', e));
         this.#backfillMotion(sock).catch(e => log('warn', 'recovering motion photos', e));
+        this.#backfillHd(sock).catch(e => log('warn', 'removing duplicate HD copies', e));
       } else if (u.connection === 'close') {
         this.#clearLinkPreviews();
         this.#observedChatLocks.clear();
@@ -1858,6 +1861,32 @@ export class WhatsApp {
     }
   }
 
+  /** Remove HD-copy children that earlier versions exposed as separate messages. */
+  async #backfillHd(sock: WASocket) {
+    const task = 'hd-photos-v1';
+    if (this.#store.isDone(task)) return;
+    for (let cursor = { chat: '', id: '' }; this.#sock === sock && !this.#closing;) {
+      const page = this.#store.rawAfter(cursor.chat, cursor.id, 100);
+      if (!page.length) {
+        this.#store.setDone(task);
+        return;
+      }
+      this.#commit(() => {
+        for (const { chat, id, body: bytes } of page) {
+          if (!(isPnUser(chat) || isLidUser(chat) || isJidGroup(chat))) continue;
+          const m = proto.WebMessageInfo.decode(bytes) as WAMessage;
+          if (m.key.id !== id || !m.key.remoteJid || this.id(m.key.remoteJid) !== this.id(chat)) continue;
+          if (!hdChild(m.message)) continue;
+          const canonical = this.id(chat);
+          this.#store.dropMessage(chat, id);
+          this.#store.push({ event: 'delete', chat: canonical, id });
+        }
+      });
+      cursor = page.at(-1)!;
+      await new Promise(resolve => setImmediate(resolve));
+    }
+  }
+
   /** Once per account: what older versions left out of messages they stored. */
   async #backfill() {
     if (this.#store.isDone('context6')) return;
@@ -1877,6 +1906,7 @@ export class WhatsApp {
         if (chat === STATUS_CHAT) continue;
         const stored = proto.WebMessageInfo.decode(bytes);
         const content = stored.message;
+        if (hdChild(content)) continue;
         receipts.push(...this.#receipts(chat, stored));
         const b = body(content);
         if (!b) continue;
