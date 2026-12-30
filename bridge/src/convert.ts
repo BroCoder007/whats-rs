@@ -16,6 +16,12 @@ export const muteSeconds = (v: Num): number => {
   return n < 0 ? Number.MAX_SAFE_INTEGER : n > 1e11 ? Math.floor(n / 1000) : n;
 };
 
+/** Chat pin times arrive in seconds from history and in milliseconds from live updates. */
+export const pinMillis = (v: Num): number => {
+  const n = num(v);
+  return n > 1e11 ? n : n * 1000;
+};
+
 /** Baileys: 0 error, 1 pending, 2 server ack, 3 delivered, 4 read, 5 played. */
 export const status = (s: number | null | undefined, fallback: Status = 2): Status =>
   s == null ? fallback : (Math.min(4, Math.max(0, s)) as Status);

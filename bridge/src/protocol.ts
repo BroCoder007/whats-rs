@@ -126,6 +126,8 @@ export interface Chat {
   ts?: number;
   unread?: number;
   pinned?: boolean;
+  /** Milliseconds, so chats pinned within one second keep their order. */
+  pinnedAt?: number;
   mutedUntil?: number;
   archived?: boolean;
   /** Seconds until messages vanish, 0 for never. */

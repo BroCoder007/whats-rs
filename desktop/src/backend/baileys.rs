@@ -2823,6 +2823,38 @@ mod tests {
     }
 
     #[test]
+    fn pins_keep_the_phone_order_however_they_arrive() {
+        let archive = Archive::in_memory().unwrap();
+        let (newer, older) = ("1@s.whatsapp.net", "2@g.us");
+        let patch = |chat: Value| {
+            persist(&archive, &json!({ "event": "chats", "chats": [chat] })).unwrap();
+        };
+        let pinned = || {
+            [newer, older].map(|id| {
+                let chat = archive.chat(id).unwrap().unwrap();
+                (chat.pinned, chat.pinned_at)
+            })
+        };
+        // An account linked earlier has these saved with the time they arrived.
+        patch(json!({ "id": newer, "pinned": true }));
+        patch(json!({ "id": older, "pinned": true }));
+        patch(json!({ "id": newer, "pinned": true, "pinnedAt": 2_000 }));
+        patch(json!({ "id": older, "pinned": true, "pinnedAt": 1_000 }));
+        patch(json!({ "id": older, "ts": 50, "unread": 0 }));
+        assert_eq!(pinned(), [(true, 2_000), (true, 1_000)]);
+
+        // Pinning again moves it to the top, even from a phone whose clock is behind.
+        patch(json!({ "id": older, "pinned": false }));
+        assert_eq!(pinned()[1], (false, 0));
+        patch(json!({ "id": older, "pinned": true, "pinnedAt": 3_000 }));
+        assert_eq!(pinned(), [(true, 2_000), (true, 3_000)]);
+
+        // So does pinning it here.
+        archive.set_pinned(newer, true).unwrap();
+        assert!(pinned()[0].1 > 3_000);
+    }
+
+    #[test]
     fn store_replacement_resets_the_replay_cursor() {
         let (events, _) = std::sync::mpsc::channel();
         let ui = Ui {

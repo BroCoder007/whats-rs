@@ -134,7 +134,7 @@ test('history gives chats, names and old messages', () => {
   });
   const e = out();
   assert.deepEqual(e.map(x => x.event), ['contacts', 'chats', 'messages']);
-  assert.deepEqual(e[1].chats[0], { id: PN, ts: 1_700_000_000, unread: 3, pinned: true, mutedUntil: Number.MAX_SAFE_INTEGER, archived: false });
+  assert.deepEqual(e[1].chats[0], { id: PN, ts: 1_700_000_000, unread: 3, pinned: true, pinnedAt: 1000, mutedUntil: Number.MAX_SAFE_INTEGER, archived: false });
   assert.equal(e[2].origin, 'history');
   assert.deepEqual(live, [{ event: 'history', progress: 40 }]);
 });

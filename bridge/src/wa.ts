@@ -18,12 +18,13 @@ import makeWASocket, {
 } from 'baileys';
 import type { AnyMessageContent, Chat as WAChat, Contact as WAContact, GroupMetadata, ReconnectContext, WAMessage, WAMessageKey, WASocket, WAUrlInfo } from 'baileys';
 import { CallCenter, voipManager } from './calls.ts';
+import { readPinnedChats } from './chat-pins.ts';
 import { callHistoryMessage, callHistoryRecord, inlineCallHistory } from './call-history.ts';
 import { checkNumber, contactContent, savePerson } from './contacts.ts';
 import { browseCommunities, editGroup, groupAccess, groupCall, GroupFailure, groupId, groupLink, groupSnapshot, inspectCommunitySubgroup, inviteCode, invitePreview, memberIds, originalGroupInvite, privateGroupInvite, privateInviteAddress, supportsCommunityJoin } from './groups.ts';
 import { gifToMp4, listCallDevices, waveform } from './media.ts';
 import { actionableContent, interactiveButtons } from './interactive.ts';
-import { album, body, forwarded, hasEveryoneToken, mentions, message, messageEphemeral, muteSeconds, num, preview, status, stickerSound, textPoll, viewOnce } from './convert.ts';
+import { album, body, forwarded, hasEveryoneToken, mentions, message, messageEphemeral, muteSeconds, num, pinMillis, preview, status, stickerSound, textPoll, viewOnce } from './convert.ts';
 import { isMotionPhoto, motionChild } from './motion.ts';
 import { log, waLogger } from './log.ts';
 import { previewProxyAgent } from './preview-proxy.ts';
@@ -244,6 +245,9 @@ export class WhatsApp {
   #statusPrivacy?: proto.SyncActionValue.IStatusPrivacyAction;
   #statusContacts = new Set<string>();
   #statusConnection = 0;
+  /** Chats whose pin changed on this socket. The one-time pin read must not undo that. */
+  #livePins = new Set<string>();
+  #readingPins?: WASocket;
   #observedChatLocks = new Set<string>();
   #chatLockAccount?: string;
   #provedAccount?: string[] | null;
@@ -772,10 +776,16 @@ export class WhatsApp {
       if (c.unreadCount === -1) chat.unread = -1;
       else if (full && c.unreadCount != null) chat.unread = Math.max(0, c.unreadCount);
       else if (c.unreadCount === 0) chat.unread = 0;
-      if (c.pinned !== undefined) chat.pinned = !!c.pinned;
-      if (c.muteEndTime !== undefined) chat.mutedUntil = muteSeconds(c.muteEndTime as never);
+      // A history row inherits null for whatever it does not mention. Only an own null turns a setting off.
+      const has = (key: 'pinned' | 'muteEndTime' | 'ephemeralExpiration') => Object.hasOwn(c, key) && c[key] !== undefined;
+      if (has('pinned')) {
+        chat.pinned = !!c.pinned;
+        if (c.pinned) chat.pinnedAt = pinMillis(c.pinned);
+        if (!full) this.#livePins.add(chat.id);
+      }
+      if (has('muteEndTime')) chat.mutedUntil = muteSeconds(c.muteEndTime as never);
       if (c.archived != null) chat.archived = c.archived;
-      if (c.ephemeralExpiration !== undefined && this.#store.setExpiry(chat.id, c.ephemeralExpiration ?? 0)) chat.disappearing = c.ephemeralExpiration ?? 0;
+      if (has('ephemeralExpiration') && this.#store.setExpiry(chat.id, c.ephemeralExpiration ?? 0)) chat.disappearing = c.ephemeralExpiration ?? 0;
       if (full || Object.keys(chat).length > 1) out.push(chat);
     }
     if (out.length) this.#store.push({ event: 'chats', chats: out });
@@ -1050,6 +1060,7 @@ export class WhatsApp {
     this.#sock = sock;
     this.#clearLinkPreviews();
     this.#observedChatLocks.clear();
+    this.#livePins.clear();
     this.#chatLockAccount = undefined;
     this.#statusPrivacy = undefined;
     this.#statusContacts.clear();
@@ -1128,10 +1139,12 @@ export class WhatsApp {
         ...(event.lastStickerSentTs !== undefined ? { lastStickerSentTs: event.lastStickerSentTs } : {}) });
     });
 
-    on('creds.update', () => {
+    on('creds.update', update => {
       const ids = this.#accountIds(sock.authState?.creds?.me);
       if (ids.length && !matchesProof(ids)) return rejectIdentity();
       saveCreds().catch(e => log('error', 'saving session', e));
+      // Counted once the first sync after linking is over.
+      if (update.accountSyncCounter) this.#backfillPins(sock).catch(e => log('warn', 'reading pinned chats', e));
     });
 
     on('connection.update', u => {
@@ -1180,6 +1193,7 @@ export class WhatsApp {
         this.#startup(sock).catch(e => log('warn', 'loading startup settings', e));
         this.#backfill().catch(e => log('warn', 'reading stored messages', e));
         this.#backfillExpiry(sock).catch(e => log('warn', 'recovering message expiry', e));
+        this.#backfillPins(sock).catch(e => log('warn', 'reading pinned chats', e));
         this.#backfillMotion(sock).catch(e => log('warn', 'recovering motion photos', e));
       } else if (u.connection === 'close') {
         this.#clearLinkPreviews();
@@ -1757,6 +1771,33 @@ export class WhatsApp {
     await sock.resyncAppState(['critical_unblock_low'], false);
     const { critical_unblock_low: got } = await sock.authState.keys.get('app-state-sync-version', ['critical_unblock_low']);
     if (got) this.#store.setDone('names');
+  }
+
+  /**
+   * Once per account: applies the pins already set in WhatsApp. During the first
+   * sync Baileys holds them until history brings the chat under the same id, so
+   * they are lost when history was delivered first, or used the chat's other id.
+   */
+  async #backfillPins(sock: WASocket) {
+    const task = 'chat-pins-v1';
+    // Before the first sync ends the keys that decrypt the pins may not be here.
+    if (this.#readingPins === sock || this.#store.isDone(task) || !sock.authState?.creds?.accountSyncCounter) return;
+    this.#readingPins = sock;
+    try {
+      const pinned = await readPinnedChats(sock, this.#mediaDownloadOptions() as RequestInit);
+      const numbers = await sock.signalRepository.lidMapping.getPNsForLIDs([...pinned.keys()].filter(id => isLidUser(id)));
+      if (this.#sock !== sock || this.#rejectedSocket === sock || this.#closing) return;
+      this.#commit(() => {
+        for (const { lid, pn } of numbers ?? []) this.#learn(lid, pn);
+        // A LID that matches no number and no messages would only add a nameless second chat.
+        const chats = [...pinned].map(([jid, at]) => ({ id: this.id(jid), pinned: at }))
+          .filter(({ id }) => !this.#livePins.has(id) && (!isLidUser(id) || this.#store.lastRaw(id).length));
+        this.#chats(chats, false);
+        this.#store.setDone(task);
+      });
+    } finally {
+      if (this.#readingPins === sock) this.#readingPins = undefined;
+    }
   }
 
   /** Recover older deadlines directly from the original per-message envelopes. */
