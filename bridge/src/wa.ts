@@ -27,6 +27,7 @@ import { actionableContent, interactiveButtons } from './interactive.ts';
 import { album, body, forwarded, hasEveryoneToken, mentions, message, messageEphemeral, muteSeconds, num, pinMillis, preview, status, stickerSound, textPoll, viewOnce } from './convert.ts';
 import { hdChild } from './hd.ts';
 import { isMotionPhoto, motionChild } from './motion.ts';
+import { lidAliasesFromKeys, readLidAliasesFromSqlite, type LidAliasPair, type LidMappingKeys } from './lid-aliases.ts';
 import { log, waLogger } from './log.ts';
 import { previewProxyAgent } from './preview-proxy.ts';
 import type { Receipt, Chat, Contact, DurableEvent, LiveEvent, Link, Message, Methods, Poll, PollResults, Story } from './protocol.ts';
@@ -215,6 +216,8 @@ export class WhatsApp {
   #photoActive = 0;
   #photoWaiters: ((granted: boolean) => void)[] = [];
   #business = new Map<string, string>();
+  /** Unresolved LIDs with an in-flight lookup through Baileys' mapping store. */
+  #lidLookups = new Set<string>();
   /** When each chat's presence was last requested, so periodic refreshes re-subscribe. */
   #watchedAt = new Map<string, number>();
   /**
@@ -308,6 +311,47 @@ export class WhatsApp {
     this.#reactions = next;
   }
 
+  /** Feed validated pairs from the SQLite auth state into the durable alias table. */
+  #applyStoredAliases(pairs: readonly LidAliasPair[]) {
+    if (!pairs.length || this.#closing) return;
+    this.#commit(() => {
+      for (const { lid, pn } of pairs) this.#learn(lid, pn);
+    });
+  }
+
+  /** Read mappings written by Baileys without a `lid-mapping.update` event (async auth path). */
+  async #loadStoredAliases(keys: LidMappingKeys | undefined) {
+    const pairs = await lidAliasesFromKeys(keys);
+    if (this.#sock || this.#closing) return;
+    this.#applyStoredAliases(pairs);
+  }
+
+  /**
+   * Ask Baileys for a mapping when a LID appears without an alternate JID.
+   * A null answer leaves the stable LID chat untouched; a mapping is merged
+   * through the normal alias path and never invents a phone number.
+   */
+  #resolveLid(sock: WASocket | undefined, jid?: string | null) {
+    if (!sock || !jid || !isLidUser(jid)) return;
+    const lid = jidNormalizedUser(jid);
+    if (this.#store.alias(lid) || this.#lidLookups.has(lid)) return;
+    const lookup = (sock as unknown as {
+      signalRepository?: { lidMapping?: { getPNsForLIDs?: (lids: string[]) => Promise<{ lid: string; pn: string }[] | null> } };
+    }).signalRepository?.lidMapping;
+    if (typeof lookup?.getPNsForLIDs !== 'function') return;
+    this.#lidLookups.add(lid);
+    void lookup.getPNsForLIDs([lid]).then(pairs => {
+      if (this.#sock !== sock || this.#rejectedSocket === sock || this.#closing || !Array.isArray(pairs)) return;
+      const resolved = pairs.filter(pair => pair && typeof pair.lid === 'string' && typeof pair.pn === 'string');
+      if (!resolved.length) return;
+      this.#commit(() => {
+        for (const pair of resolved) this.#learn(pair.lid, pair.pn);
+      });
+    }).catch(e => log('warn', 'resolving LID alias', e)).finally(() => {
+      this.#lidLookups.delete(lid);
+    });
+  }
+
   /** Canonical id of the logged-in account, for own messages, echoes and local reaction receipts. */
   #ownId(sock: WASocket | undefined = this.#sock): string | undefined {
     const user = sock?.user;
@@ -358,6 +402,8 @@ export class WhatsApp {
     // Learn aliases carried by either key before resolving chat or sender, so a
     // reaction never lands under a LID that its own event is about to merge.
     for (const [a, b] of reactionPairs(target, senderKey)) this.#learn(a, b);
+    this.#resolveLid(sock, target?.remoteJid);
+    this.#resolveLid(sock, senderKey?.participant ?? senderKey?.remoteJid);
     const chat = this.#chatOf(target as WAMessageKey);
     if (!chat) return;
     const author = senderKey?.fromMe ? this.#ownId(sock) ?? reactionAuthor(senderKey) : reactionAuthor(senderKey);
@@ -385,8 +431,12 @@ export class WhatsApp {
   #chatOf(key: WAMessageKey): string | undefined {
     const jid = key.remoteJid;
     if (!jid || isJidBroadcast(jid) || isJidNewsletter(jid)) return undefined;
-    if (!isJidGroup(jid)) this.#learn(jid, key.remoteJidAlt);
+    if (!isJidGroup(jid)) {
+      this.#learn(jid, key.remoteJidAlt);
+      this.#resolveLid(this.#sock, jid);
+    }
     this.#learn(key.participant, key.participantAlt);
+    this.#resolveLid(this.#sock, key.participant);
     return this.id(jid);
   }
 
@@ -1028,7 +1078,11 @@ export class WhatsApp {
     if (this.#proxyBlocked) throw new Error('Preview proxy configuration failed.');
     mkdirSync(this.#dir, { recursive: true });
     this.#auth ??= await useSqliteAuthState({ dbPath: join(this.#dir, 'session.db'), driver: 'node:sqlite' });
+    if (this.#sock || this.#closing) return;
     const auth = this.#auth;
+    // Existing mappings must be learned before history/live events from this socket.
+    await this.#loadStoredAliases(auth.state.keys as unknown as LidMappingKeys);
+    if (this.#sock || this.#closing) return;
     const proxy = this.#proxyAgent;
     const sock = makeWASocket({
       auth: { creds: auth.state.creds, keys: makeCacheableSignalKeyStore(auth.state.keys, waLogger) },
@@ -1060,6 +1114,10 @@ export class WhatsApp {
     this.#clientRuns.clear();
     this.#clientWaiters.clear();
     this.#sock = sock;
+    this.#lidLookups.clear();
+    // Direct attach callers (and tests) may not go through #open's async auth
+    // read, so load persisted pairs synchronously before any socket event.
+    this.#applyStoredAliases(readLidAliasesFromSqlite(this.#dir));
     this.#clearLinkPreviews();
     this.#observedChatLocks.clear();
     this.#livePins.clear();
