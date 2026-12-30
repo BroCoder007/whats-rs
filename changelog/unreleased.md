@@ -5,6 +5,7 @@ title:
 ## App
 
 ### Fixes
+- **Chats and quotes after relinking:** Existing private-ID chats now merge into their phone-number chats using mappings already saved on this device, including their messages, quotes and reactions.
 - **Duplicate photos:** Received photos that WhatsApp sends with a separate HD copy now appear once, with the original caption and time.
 - **Message conversion hardening:** Deeply nested comment wrappers stop at a bounded depth, and call audio playback restricts FFplay to file/pipe inputs.
 - **Pinned chats:** Chats already pinned in WhatsApp stay pinned after linking, in the same order as on your phone. Mute and the message timer no longer switch off while older chats load.
