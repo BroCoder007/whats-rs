@@ -424,7 +424,7 @@ export function videoCaptureArgs(plan: MediaPlan): string[] {
 
 export function playbackArgs(): string[] {
   // FFplay 8 no longer takes -ac; -ch_layout works there and in FFmpeg 6+ builds.
-  return ['-hide_banner', '-loglevel', 'error', '-nodisp', '-autoexit', '-fflags', 'nobuffer', '-f', 's16le', '-ar', String(CALL_RATE), '-ch_layout', 'mono', '-i', 'pipe:0'];
+  return ['-hide_banner', '-loglevel', 'error', '-protocol_whitelist', 'file,pipe', '-nodisp', '-autoexit', '-fflags', 'nobuffer', '-f', 's16le', '-ar', String(CALL_RATE), '-ch_layout', 'mono', '-i', 'pipe:0'];
 }
 
 function pulsePlaybackArgs(route: InputSpec): string[] {

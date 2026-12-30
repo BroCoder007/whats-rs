@@ -114,6 +114,16 @@ test('comments unwrap nested content and encrypted comments stay hidden', () => 
   assert.equal(body({ encCommentMessage: { encPayload: new Uint8Array([1, 2]) } }), undefined);
 });
 
+test('comment wrappers stop at the bounded conversion depth', () => {
+  let shallow: WAMessageContent = { conversation: 'Visible comment' };
+  for (let i = 0; i < 7; i++) shallow = { commentMessage: { message: shallow } };
+  assert.deepEqual(body(shallow), { kind: 'text', text: 'Visible comment' });
+
+  let deep: WAMessageContent = { conversation: 'Hidden deep comment' };
+  for (let i = 0; i < 20; i++) deep = { commentMessage: { message: deep } };
+  assert.deepEqual(body(deep), { kind: 'unsupported', text: '' });
+});
+
 test('responses use display text only, never ids or params payloads', () => {
   assert.deepEqual(body({
     buttonsResponseMessage: { selectedButtonId: 'secret-id', selectedDisplayText: 'Yes please', contextInfo: { stanzaId: 'b1' } },
