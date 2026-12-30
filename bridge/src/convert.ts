@@ -1,6 +1,7 @@
 /** Pure conversions from Baileys shapes to the contract in protocol.ts. */
 import { proto, WAMessageStubType, isJidGroup, jidNormalizedUser, normalizeMessageContent, getContentType, getEphemeralExpiration } from 'baileys';
 import type { WAMessage, WAMessageContent } from 'baileys';
+import { hdChild } from './hd.ts';
 import { isMotionPhoto, motionChild } from './motion.ts';
 import type { Kind, Link, Media, Mention, Message, MessageEphemeral, Poll, Quote, Status } from './protocol.ts';
 import { EVERYONE_MENTION_ID } from './protocol.ts';
@@ -456,7 +457,7 @@ function quotedMentions(context: Context, id: (jid: string) => string, chat: str
 }
 
 export function message(m: WAMessage, chat: string, id: (jid: string) => string, me: string | undefined): Message | undefined {
-  if (!m.key.id || motionChild(m.message)) return undefined;
+  if (!m.key.id || motionChild(m.message) || hdChild(m.message)) return undefined;
   let b = body(m.message);
   if (!b) {
     if (m.key.isViewOnce) b = { kind: 'viewOnce', text: '' };
