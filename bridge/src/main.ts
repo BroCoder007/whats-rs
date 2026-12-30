@@ -18,22 +18,27 @@ if (!dir) {
 }
 mkdirSync(dir, { recursive: true });
 
-const write = (o: Outgoing) => { process.stdout.write(`${JSON.stringify(o)}\n`) };
+const write = (o: Outgoing) => process.stdout.write(`${JSON.stringify(o)}\n`);
 const store = new Store(join(dir, 'bridge.db'));
 store.beginFavoriteSession();
 
 // At most WINDOW events are in flight, so a huge history sync cannot pile up in memory on either side.
 const WINDOW = 50;
+let closing = false;
 let ready = false;
 let sent = 0;
 let acked = 0;
 const flush = () => {
-  while (ready && sent - acked < WINDOW) {
-    const page = store.pending(sent);
-    if (!page.length) return;
-    for (const e of page) { write(e); sent = e.seq }
+  if (closing || !ready || process.stdout.writableNeedDrain || sent - acked >= WINDOW) return;
+  for (const event of store.pendingEvents(sent)) {
+    // A full pipe still accepted this event. Leave the rest in SQLite until
+    // the desktop catches up, and resume strictly after the accepted event.
+    const writable = write(event);
+    sent = event.seq;
+    if (!writable || sent - acked >= WINDOW) return;
   }
 };
+process.stdout.on('drain', flush);
 
 let proofMode = false;
 let proofAccepted = false;
@@ -48,7 +53,6 @@ const wa = new WhatsApp(dir, store, event => {
   }
 }, flush, () => ready);
 
-let closing = false;
 const shutdown = async (code = 0) => {
   if (closing) return;
   closing = true;
@@ -89,7 +93,7 @@ const call = async (method: Method, params: never): Promise<unknown> => {
       if (account ? !owner || !account.includes(owner) || expectedStore !== store.id : owner !== null) {
         throw new Error('Could not verify the owner of the local WhatsApp history.');
       }
-      if (!account && (hello.lockedChats.length || store.hasFavoriteSnapshots() || store.pending(0).length || store.rawAfter('', '', 1).length)) {
+      if (!account && (hello.lockedChats.length || store.hasFavoriteSnapshots() || store.hasHistory())) {
         throw new Error('Could not verify the owner of the local WhatsApp history.');
       }
       if (account && owner) wa.setFavoriteOwner(owner, store.id);

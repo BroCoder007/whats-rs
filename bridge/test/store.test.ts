@@ -8,6 +8,21 @@ import { Store } from '../src/store.ts';
 const PN = '919800000001@s.whatsapp.net';
 const LID = '12345@lid';
 
+test('prior history includes both pending events and raw messages', () => {
+  const store = new Store(':memory:');
+  try {
+    assert.equal(store.hasHistory(), false);
+    store.push({ event: 'delete', chat: PN, id: 'M1' });
+    assert.equal(store.hasHistory(), true);
+    store.ack(1);
+    assert.equal(store.hasHistory(), false);
+    store.putRaw(PN, 'M2', 100, Buffer.from('fixture'));
+    assert.equal(store.hasHistory(), true);
+  } finally {
+    store.close();
+  }
+});
+
 test('putAlias migrates disappearing-message deadlines so expiry still deletes raw content', () => {
   const dir = mkdtempSync(join(tmpdir(), 'dak-store-'));
   const store = new Store(join(dir, 'bridge.db'));

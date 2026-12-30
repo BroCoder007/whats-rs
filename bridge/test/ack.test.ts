@@ -8,6 +8,39 @@ import { start } from './harness.ts';
 
 const PN = '919800000001@s.whatsapp.net';
 
+test('large history events resume in order after a full pipe and partial acknowledgements', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dak-replay-'));
+  const store = new Store(join(dir, 'bridge.db'));
+  const text = 'x'.repeat(128 * 1024);
+  for (let i = 1; i <= 55; i++) {
+    store.push({ event: 'messages', origin: 'history', messages: [
+      { chat: PN, id: String(i), ts: i, fromMe: true, kind: 'text', status: 2, text },
+    ] });
+  }
+  store.close();
+
+  const b = start(dir);
+  try {
+    await b.call('hello', { protocol: 1 });
+    await b.until(e => e.seq === 50, 10_000);
+    await b.call('ack', { seq: 1 });
+    await b.until(e => e.seq === 51, 10_000);
+    // A zero acknowledgement acts as a barrier without opening another slot.
+    await b.call('ack', { seq: 0 });
+    assert.equal(b.events.length, 51);
+    await b.call('ack', { seq: 51 });
+    await b.until(e => e.seq === 55, 10_000);
+    assert.equal(b.events.length, 55);
+    for (const [i, event] of b.events.entries()) {
+      assert.equal(event.seq, i + 1);
+      assert.equal(event.messages[0].id, String(i + 1));
+      assert.equal(event.messages[0].text, text);
+    }
+  } finally {
+    await b.clean();
+  }
+});
+
 test('invalid ack sequences return an error and do not stall later delivery', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'dak-ack-'));
   const store = new Store(join(dir, 'bridge.db'));

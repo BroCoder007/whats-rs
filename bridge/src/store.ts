@@ -33,6 +33,7 @@ export class Store {
   readonly id: string;
   #db: DatabaseSync;
   #push; #ack; #pending; #putRaw; #getRaw; #getRawAny; #putAlias; #getAlias; #last; #putVote; #votes;
+  #deadline; #expired;
 
   constructor(path: string) {
     this.#db = new DatabaseSync(path);
@@ -85,6 +86,8 @@ export class Store {
     this.#push = p('INSERT INTO outbox (body) VALUES (?)');
     this.#ack = p('DELETE FROM outbox WHERE seq <= ?');
     this.#pending = p('SELECT seq, body FROM outbox WHERE seq > ? ORDER BY seq LIMIT 50');
+    this.#deadline = p('SELECT due FROM deadlines WHERE chat=? AND id=?');
+    this.#expired = p('SELECT 1 FROM expired_messages WHERE chat=? AND id=?');
     this.#putRaw = p('INSERT INTO raw (chat, id, ts, body) VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE SET body = excluded.body, ts = excluded.ts');
     this.#getRaw = p('SELECT body FROM raw WHERE chat = ? AND id = ?');
     // A retry may use a phone JID for an earlier LID. Never cross chat
@@ -240,10 +243,19 @@ export class Store {
     });
   }
 
-  /** Unconfirmed events after `seq`, a page at a time. */
+  /** Check for prior account data without reading any message bodies. */
+  hasHistory(): boolean {
+    return !!this.#db.prepare('SELECT 1 FROM outbox UNION ALL SELECT 1 FROM raw LIMIT 1').get();
+  }
+
   pending(after: number): (DurableEvent & { seq: number })[] {
+    return Array.from(this.pendingEvents(after));
+  }
+
+  /** Decode one unconfirmed event at a time, even for pages full of thumbnails. */
+  *pendingEvents(after: number): Generator<DurableEvent & { seq: number }> {
     const now = Math.floor(Date.now() / 1000);
-    return (this.#pending.all(after) as { seq: number; body: string }[]).map(({ seq, body }) => {
+    for (const { seq, body } of this.#pending.iterate(after) as Iterable<{ seq: number; body: string }>) {
       const event: DurableEvent = JSON.parse(body);
       if (event.event === 'messages') {
         event.messages = event.messages.filter(row => !this.isExpired(row.chat, row.id, now));
@@ -251,10 +263,11 @@ export class Store {
           if (row.quote && this.isExpired(row.chat, row.quote.id, now)) row.quote.text = 'Message';
         }
       } else if (event.event === 'edit' && this.isExpired(event.chat, event.id, now)) {
-        return { event: 'delete', chat: event.chat, id: event.id, seq };
+        yield { event: 'delete', chat: event.chat, id: event.id, seq };
+        continue;
       }
-      return { ...event, seq };
-    });
+      yield { ...event, seq };
+    }
   }
 
   putRaw(chat: string, id: string, ts: number, body: Uint8Array) { this.#putRaw.run(chat, id, ts, body) }
@@ -288,7 +301,7 @@ export class Store {
     this.#db.prepare('INSERT INTO deadlines VALUES (?,?,?) ON CONFLICT DO UPDATE SET due=min(due,excluded.due)').run(chat,id,due);
   }
   deadline(chat: string, id: string): number | undefined {
-    const row = this.#db.prepare('SELECT due FROM deadlines WHERE chat=? AND id=?').get(chat, id) as { due: number } | undefined;
+    const row = this.#deadline.get(chat, id) as { due: number } | undefined;
     return row?.due;
   }
   cancelExpiry(chat: string, id: string) {
@@ -297,7 +310,7 @@ export class Store {
   isExpired(chat: string, id: string, now: number): boolean {
     const canonical = this.alias(chat) ?? chat;
     if ((this.deadline(canonical, id) ?? Infinity) <= now) return true;
-    return !!this.#db.prepare('SELECT 1 FROM expired_messages WHERE chat=? AND id=?').get(canonical, id);
+    return !!this.#expired.get(canonical, id);
   }
   expireMessage(chat: string, id: string) {
     this.transaction(() => {
