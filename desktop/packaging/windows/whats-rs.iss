@@ -10,7 +10,7 @@
 ;   iscc /Qp /DVersion=1.0.0 /DNumericVersion=1.0.0.0 ^
 ;        /DStageDir=C:\path\to\extracted-package ^
 ;        /DOutputDir=C:\path\to\output ^
-;        /DIconFile=C:\path\to\repo\crates\dak\assets\icon.ico ^
+;        /DIconFile=C:\path\to\repo\desktop\assets\brand\icon.ico ^
 ;        desktop\packaging\windows\whats-rs.iss
 ;
 ; desktop/src/notify.rs checks the shortcut lines here. The identity, AppId, publisher, URLs and

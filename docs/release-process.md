@@ -221,7 +221,7 @@ node --test packaging/sign-update.test.mjs
 
 # Validate workflow YAML and the Inno Setup script syntax (requires Inno Setup 6.3+)
 python -c "import yaml, pathlib; [yaml.safe_load(p.read_text(encoding='utf-8')) for p in pathlib.Path('.github/workflows').glob('*.yml')]; print('workflow YAML parsed')"
-iscc /Qp /DVersion=0.0.0-ci /DNumericVersion=0.0.0.0 /DStageDir=<extracted-package> /DOutputDir=<out> /DIconFile=<repo>\crates\dak\assets\icon.ico desktop\packaging\windows\whats-rs.iss
+iscc /Qp /DVersion=0.0.0-ci /DNumericVersion=0.0.0.0 /DStageDir=<extracted-package> /DOutputDir=<out> /DIconFile=<repo>\desktop\assets\brand\icon.ico desktop\packaging\windows\whats-rs.iss
 ```
 
 Latest local synthetic verification (2026-12-29, isolated synthetic data): `node scripts/changelog/build.mjs --check` passed; release tool tests **7 passed**; desktop `cargo test --locked --lib` **3,719 passed / 0 failed / 27 ignored**; `cargo test --locked --test update_flags` **3 passed**; `node --test packaging/sign-update.test.mjs` **5 passed**; packaging tests passed. No live WhatsApp or paired-device verification is recorded.

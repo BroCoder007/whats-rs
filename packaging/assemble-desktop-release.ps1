@@ -36,7 +36,7 @@ $numericVersion = "$($Matches[1]).$($Matches[2]).$($Matches[3]).0"
 
 $repoRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $installerScript = Join-Path $repoRoot 'desktop\packaging\windows\whats-rs.iss'
-if (!$IconPath) { $IconPath = Join-Path $repoRoot 'crates\dak\assets\icon.ico' }
+if (!$IconPath) { $IconPath = Join-Path $repoRoot 'desktop\assets\brand\icon.ico' }
 $PackageZip = [System.IO.Path]::GetFullPath($PackageZip, (Get-Location).ProviderPath)
 $IconPath = [System.IO.Path]::GetFullPath($IconPath, (Get-Location).ProviderPath)
 $OutputDirectory = [System.IO.Path]::GetFullPath($OutputDirectory, (Get-Location).ProviderPath)
