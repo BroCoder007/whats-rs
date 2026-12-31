@@ -27,18 +27,20 @@ const OTHER = '919800000012@s.whatsapp.net';
 function fixture(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), 'dak-scheduled-'));
   const db = join(dir, 'bridge.db');
+  const socketFor = (ev: EventEmitter, account = ME) => ({
+    user: { id: account }, ev, ws: new EventEmitter(), getStatus: () => 'open',
+    destroy: async () => {}, logout: async () => {},
+    authState: { creds: { me: { id: account } } },
+    async groupFetchAllParticipating() { return {}; },
+    async fetchPrivacySettings() { return { last: 'all', readreceipts: 'none' }; },
+    async getUsername() { return { username: 'fixture' }; },
+    async resyncAppState() {},
+  });
   const attach = () => {
     const store = new Store(db);
     const wa = new WhatsApp(dir, store, () => {}, () => {});
     const ev = new EventEmitter();
-    const sock = {
-      user: { id: ME }, ev, ws: new EventEmitter(), getStatus: () => 'open', destroy: async () => {},
-      authState: { creds: { me: { id: ME } } },
-      async groupFetchAllParticipating() { return {}; },
-      async fetchPrivacySettings() { return { last: 'all', readreceipts: 'none' }; },
-      async getUsername() { return { username: 'fixture' }; },
-      async resyncAppState() {},
-    };
+    const sock = socketFor(ev);
     wa.attach(sock as unknown as WASocket, async () => {});
     return { store, wa, ev, sock };
   };
@@ -50,6 +52,13 @@ function fixture(t: TestContext) {
     get wa() { return state.wa; },
     get ev() { return state.ev; },
     async reopen() { await close(); state = attach(); },
+    relink(account = ME) {
+      const ev = new EventEmitter();
+      const sock = socketFor(ev, account);
+      state.wa.attach(sock as unknown as WASocket, async () => {});
+      state.ev = ev;
+      state.sock = sock;
+    },
     receive(...messages: unknown[]) {
       state.ev.emit('messages.upsert', { messages, type: 'notify' });
     },
@@ -327,7 +336,7 @@ test('an unscheduled or cancelled scheduled message never leaves a row or delete
 
 test('opening removes scheduled placeholders stored by earlier versions once', async t => {
   const f = fixture(t);
-  const { encrypted } = scheduled({ conversation: 'old placeholder' });
+  const { encrypted, inner } = scheduled({ conversation: 'old placeholder' });
   const encode = (value: WAMessage) => proto.WebMessageInfo.encode(proto.WebMessageInfo.fromObject(value)).finish();
   f.store.putRaw(CHAT, 'OLD_PLACEHOLDER', 1500, encode(message('OLD_PLACEHOLDER', encrypted.wrapped, 1500) as WAMessage));
   f.store.putRaw(CHAT, 'REAL', 1501, encode(message('REAL', { conversation: 'real' }, 1501) as WAMessage));
@@ -336,12 +345,49 @@ test('opening removes scheduled placeholders stored by earlier versions once', a
   await new Promise(resolve => setTimeout(resolve, 80));
   const events = f.drain();
   assert.deepEqual(events.filter(event => event.event === 'delete'), [
-    { event: 'delete', chat: CHAT, id: 'OLD_PLACEHOLDER' },
+    { event: 'delete', chat: CHAT, id: 'OLD_PLACEHOLDER', reason: 'placeholder' },
   ]);
   assert.equal(f.store.getRaw(CHAT, 'OLD_PLACEHOLDER'), undefined);
   assert.ok(f.store.getRaw(CHAT, 'REAL'));
 
+  f.receive(message('OLD_PLACEHOLDER', inner, 2200));
+  const reveal = f.drain().filter(event => event.event === 'messages');
+  assert.deepEqual(reveal.flatMap(event => event.messages).map((row: any) => [row.id, row.ts, row.text]), [
+    ['OLD_PLACEHOLDER', 2200, 'old placeholder'],
+  ]);
+
   f.open();
   await new Promise(resolve => setTimeout(resolve, 40));
   assert.equal(f.drain().filter(event => event.event === 'delete').length, 0);
+});
+
+test('logout clears hidden scheduled placeholders before a relink', async t => {
+  const f = fixture(t);
+  const { encrypted } = scheduled({ conversation: 'hidden' });
+  f.receive(message('SAME_ID', encrypted.wrapped, 1500));
+  assert.deepEqual(f.drain(), []);
+
+  await f.wa.logout();
+  f.relink();
+  f.update([{
+    key: { remoteJid: CHAT, id: 'SAME_ID', fromMe: false },
+    update: { message: null },
+  }]);
+  assert.deepEqual(f.drain(), [{ event: 'delete', chat: CHAT, id: 'SAME_ID' }]);
+});
+
+test('a privacy-id merge rekeys hidden scheduled placeholders', async t => {
+  const f = fixture(t);
+  const lid = '123456789012345@lid';
+  const { encrypted } = scheduled({ conversation: 'hidden on lid' });
+  f.receive(message('ALIASED', encrypted.wrapped, 1500, lid));
+  assert.deepEqual(f.drain(), []);
+
+  f.ev.emit('lid-mapping.update', { lid, pn: CHAT });
+  assert.deepEqual(f.drain(), [{ event: 'merge', from: lid, to: CHAT }]);
+  f.update([{
+    key: { remoteJid: CHAT, id: 'ALIASED', fromMe: false },
+    update: { message: null, messageStubType: proto.WebMessageInfo.StubType.REVOKE },
+  }]);
+  assert.deepEqual(f.drain(), []);
 });

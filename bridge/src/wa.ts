@@ -301,6 +301,7 @@ export class WhatsApp {
       if (this.#observedChatLocks.delete(l)) this.#observedChatLocks.add(p);
       this.#store.push({ event: 'merge', from: l, to: p });
       this.#rekeyReactions(l, p);
+      this.#rekeyHiddenScheduled(l, p);
     }
   }
 
@@ -312,6 +313,18 @@ export class WhatsApp {
       next.set(`${chat === from ? to : chat}\0${id}\0${sender === from ? to : sender}`, emoji);
     }
     this.#reactions = next;
+  }
+
+  #rekeyHiddenScheduled(from: string, to: string) {
+    if (!this.#hiddenScheduled.size) return;
+    const next = new Map<string, number>();
+    for (const [key, at] of this.#hiddenScheduled) {
+      const [chat, id] = JSON.parse(key) as [string, string];
+      const moved = JSON.stringify([chat === from ? to : chat, id]);
+      const previous = next.get(moved);
+      if (previous === undefined || at > previous) next.set(moved, at);
+    }
+    this.#hiddenScheduled = next;
   }
 
   /** Feed validated pairs from the SQLite auth state into the durable alias table. */
@@ -1987,7 +2000,7 @@ export class WhatsApp {
           if (!scheduledPlaceholder(m.message)) continue;
           const canonical = this.id(chat);
           this.#store.dropMessage(chat, id);
-          this.#store.push({ event: 'delete', chat: canonical, id });
+          this.#store.push({ event: 'delete', chat: canonical, id, reason: 'placeholder' });
         }
       });
       cursor = page.at(-1)!;
@@ -2104,6 +2117,7 @@ export class WhatsApp {
     this.#provedStore = undefined;
     this.#groups.clear();
     this.#reactions.clear();
+    this.#hiddenScheduled.clear();
     this.#business.clear();
     this.#invalidating.clear();
     this.#timer = 0;

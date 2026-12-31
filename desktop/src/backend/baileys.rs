@@ -2346,6 +2346,21 @@ fn persist(archive: &Archive, value: &Value) -> crate::archive::Result<Vec<Event
         }
         return Ok(events);
     }
+    if value["event"] == "delete" && value["reason"] == "placeholder"
+        && let (Some(chat), Some(id)) = (value["chat"].as_str(), value["id"].as_str())
+    {
+        let mut events = Vec::new();
+        if archive.remove_hidden_message(chat, id)? {
+            events.push(Event::MessageDeleted {
+                chat: chat.into(),
+                id: id.into(),
+            });
+            if let Some(chat) = archive.chat(chat)? {
+                events.push(Event::ChatUpdated(Box::new(chat)));
+            }
+        }
+        return Ok(events);
+    }
     if value["event"] == "contacts" {
         return contacts::persist(archive, value);
     }
@@ -2802,6 +2817,110 @@ mod tests {
                 .any(|event| matches!(event, Event::Incoming { .. }))
         );
         assert_eq!(archive.chat(CHAT).unwrap().unwrap().unread, 1);
+    }
+
+    #[test]
+    fn a_revealed_scheduled_message_survives_placeholder_backfill_and_notifies_once() {
+        let archive = Archive::in_memory().unwrap();
+        let placeholder = json!({
+            "event": "messages", "origin": "live", "messages": [{
+                "chat": CHAT, "id": "scheduled", "fromMe": false, "sender": CHAT,
+                "kind": "unsupported", "text": "", "status": 3, "ts": 100
+            }],
+        });
+        let initial = persist(&archive, &placeholder).unwrap();
+        assert!(initial.iter().any(
+            |event| matches!(event, Event::Incoming { notify: true, .. })
+        ));
+        assert_eq!(archive.chat(CHAT).unwrap().unwrap().unread, 1);
+        assert_eq!(
+            archive.chat(CHAT).unwrap().unwrap().last.unwrap().summary,
+            "Message on your phone"
+        );
+
+        let removed = persist(
+            &archive,
+            &json!({"event": "delete", "reason": "placeholder", "chat": CHAT, "id": "scheduled"}),
+        )
+        .unwrap();
+        assert!(removed.iter().any(|event| matches!(
+            event,
+            Event::MessageDeleted { chat, id } if chat == CHAT && id == "scheduled"
+        )));
+        assert!(removed.iter().any(|event| matches!(event, Event::ChatUpdated(_))));
+        assert!(archive.message(CHAT, "scheduled").unwrap().is_none());
+        assert!(!archive.message_removed(CHAT, "scheduled").unwrap());
+        assert_eq!(archive.chat(CHAT).unwrap().unwrap().unread, 0);
+        assert!(archive.chat(CHAT).unwrap().unwrap().last.is_none());
+
+        let reveal = json!({
+            "event": "messages", "origin": "live", "messages": [{
+                "chat": CHAT, "id": "scheduled", "fromMe": false, "sender": CHAT,
+                "senderName": "Sender", "kind": "text", "text": "Scheduled reveal",
+                "status": 3, "ts": 200
+            }],
+        });
+        let events = persist(&archive, &reveal).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::Incoming { notify: true, .. }))
+                .count(),
+            1
+        );
+        let message = archive.message(CHAT, "scheduled").unwrap().unwrap();
+        assert_eq!(message.timestamp, 200);
+        assert_eq!(message.content.summary(), "Scheduled reveal");
+        let chat = archive.chat(CHAT).unwrap().unwrap();
+        assert_eq!(chat.unread, 1);
+        assert_eq!(chat.last.unwrap().summary, "Scheduled reveal");
+
+        // A stale placeholder removal cannot remove the revealed message.
+        let stale = persist(
+            &archive,
+            &json!({"event": "delete", "reason": "placeholder", "chat": CHAT, "id": "scheduled"}),
+        )
+        .unwrap();
+        assert!(stale.is_empty());
+        assert!(archive.message(CHAT, "scheduled").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_reveal_replaces_an_existing_legacy_placeholder_at_its_scheduled_time() {
+        let archive = Archive::in_memory().unwrap();
+        persist(
+            &archive,
+            &json!({
+                "event": "messages", "origin": "live", "messages": [{
+                    "chat": CHAT, "id": "scheduled", "fromMe": false, "sender": CHAT,
+                    "kind": "unsupported", "text": "", "status": 3, "ts": 100
+                }],
+            }),
+        )
+        .unwrap();
+        let events = persist(
+            &archive,
+            &json!({
+                "event": "messages", "origin": "live", "messages": [{
+                    "chat": CHAT, "id": "scheduled", "fromMe": false, "sender": CHAT,
+                    "senderName": "Sender", "kind": "text", "text": "Revealed in place",
+                    "status": 3, "ts": 250
+                }],
+            }),
+        )
+        .unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::Incoming { .. })),
+            "the earlier placeholder already stood for this message"
+        );
+        let message = archive.message(CHAT, "scheduled").unwrap().unwrap();
+        assert_eq!(message.timestamp, 250);
+        assert_eq!(message.content.summary(), "Revealed in place");
+        let chat = archive.chat(CHAT).unwrap().unwrap();
+        assert_eq!(chat.unread, 1);
+        assert_eq!(chat.last.unwrap().summary, "Revealed in place");
     }
 
     #[test]
