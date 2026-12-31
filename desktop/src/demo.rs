@@ -6985,6 +6985,40 @@ mod tests {
         render(&mut app, &ctx);
     }
 
+    #[test]
+    fn direct_message_info_replaces_missing_times_while_open() {
+        let mut app = app();
+        apply_flags(&mut app, Some("message-info-direct"));
+        let Some(Dialog::MessageInfo { chat, message }) = app.dialog.clone() else {
+            panic!("expected direct message info");
+        };
+        let set_times = |app: &mut App, delivered, read| {
+            let row = app
+                .conversations
+                .get_mut(&chat)
+                .unwrap()
+                .message_mut(&message)
+                .unwrap();
+            row.delivered_at = delivered;
+            row.read_at = read;
+        };
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        let missing = crate::i18n::gettext(app.locale, "Time not recorded").into_owned();
+        set_times(&mut app, None, None);
+        render(&mut app, &ctx);
+        let labels = drawn_text(&render_events(&mut app, &ctx, Vec::new()).shapes);
+        assert_eq!(labels.iter().filter(|s| s.as_str() == missing).count(), 2);
+
+        let (delivered, read) = (1_700_000_000, 1_700_000_180);
+        set_times(&mut app, Some(delivered), Some(read));
+        let labels = drawn_text(&render_events(&mut app, &ctx, Vec::new()).shapes);
+        assert!(!labels.contains(&missing));
+        for at in [delivered, read] {
+            assert!(labels.contains(&crate::util::moment_stamp(app.locale, at)));
+        }
+    }
+
     /// Message info grows with its content like poll results, so a short
     /// list, the note about missing receipts included, shows without
     /// scrolling.

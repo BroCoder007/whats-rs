@@ -6,7 +6,7 @@
 //! wait for a message that has not arrived yet.
 
 use super::{Archive, Result, params, status_from_rank, status_rank};
-use crate::model::{Delivery, Recipient};
+use crate::model::{ChatKind, Delivery, Recipient};
 
 impl Archive {
     /// Called once for a newly filed outgoing message, before sending it.
@@ -69,6 +69,10 @@ impl Archive {
         ) {
             return Ok(false);
         }
+        // Groups count readers as delivered. Direct chats display each
+        // stage's own time, so a read alone cannot date the delivery.
+        let delivered =
+            status == Delivery::Delivered || ChatKind::from_id(chat) != ChatKind::Direct;
         self.connection.execute(
             "INSERT INTO group_receipts (chat, id, recipient, status, delivered_at, read_at, played_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -77,7 +81,7 @@ impl Archive {
                 delivered_at = COALESCE(MIN(delivered_at, excluded.delivered_at), delivered_at, excluded.delivered_at),
                 read_at = COALESCE(MIN(read_at, excluded.read_at), read_at, excluded.read_at),
                 played_at = COALESCE(MIN(played_at, excluded.played_at), played_at, excluded.played_at)",
-            params![chat, id, recipient, status_rank(status), at,
+            params![chat, id, recipient, status_rank(status), delivered.then_some(at),
                 (status >= Delivery::Read).then_some(at),
                 (status == Delivery::Played).then_some(at)],
         )?;
@@ -145,9 +149,8 @@ impl Archive {
         Ok(changed)
     }
 
-    /// Applies receipts that arrived before a direct message, then forgets
-    /// them: the message row keeps a direct chat's delivery times. Returns the
-    /// furthest state reached and when, if the message moved.
+    /// Applies pending direct receipts, keeping them until the outgoing row
+    /// exists. Returns the furthest stage whose ticks or time changed.
     pub fn settle_direct(&self, chat: &str, id: &str) -> Result<Option<(Delivery, i64)>> {
         let transaction = super::Batch::begin(&self.connection)?;
         let (rank, delivered_at, read_at, played_at): (
@@ -157,26 +160,25 @@ impl Archive {
             Option<i64>,
         ) = transaction.query_row(
             "SELECT MAX(status), MIN(delivered_at), MIN(read_at), MIN(played_at)
-             FROM group_receipts WHERE chat = ?1 AND id = ?2",
+             FROM group_receipts WHERE chat = ?1 AND id = ?2
+               AND EXISTS (SELECT 1 FROM messages WHERE chat = ?1 AND id = ?2 AND from_me = 1)",
             params![chat, id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
         let Some(rank) = rank else {
             return Ok(None);
         };
-        if self.message(chat, id)?.is_none() {
-            return Ok(None);
-        }
         let furthest = status_from_rank(rank);
-        let now = crate::util::now();
         let mut changed = None;
         for (status, at) in [
             (Delivery::Delivered, delivered_at),
             (Delivery::Read, read_at),
             (Delivery::Played, played_at),
         ] {
-            let at = at.unwrap_or(now);
-            if furthest >= status && self.set_status(chat, id, status, at)? {
+            if furthest >= status
+                && let Some(at) = at
+                && self.set_status(chat, id, status, at)?
+            {
                 changed = Some((status, at));
             }
         }

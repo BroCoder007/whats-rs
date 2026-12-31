@@ -3500,22 +3500,13 @@ impl Archive {
         )? == 1)
     }
 
-    /// Advances delivery state, except that `Failed` may replace it. Stores the
-    /// first timestamp for each delivery stage.
-    pub fn set_status(&self, chat: &str, id: &str, status: Delivery, at: i64) -> Result<bool> {
+    /// Advance ticks without rewriting the message body or dating the change.
+    pub(crate) fn set_status_only(&self, chat: &str, id: &str, status: Delivery) -> Result<bool> {
         let rank = status_rank(status);
         let changed = if status == Delivery::Failed {
             self.connection.execute(
                 "UPDATE messages SET status = ?3 WHERE chat = ?1 AND id = ?2",
                 params![chat, id, rank],
-            )?
-        } else if let Some(column) = stamp_column(status) {
-            self.connection.execute(
-                &format!(
-                    "UPDATE messages SET status = ?3, {column} = COALESCE({column}, ?4)
-                     WHERE chat = ?1 AND id = ?2 AND status < ?3"
-                ),
-                params![chat, id, rank, at],
             )?
         } else {
             self.connection.execute(
@@ -3523,6 +3514,25 @@ impl Archive {
                 params![chat, id, rank],
             )?
         };
+        Ok(changed > 0)
+    }
+
+    /// Advances delivery state, except that `Failed` may replace it. A receipt
+    /// can fill or improve a stage's time even after its ticks have advanced.
+    /// Returns whether either the ticks or the recorded time changed.
+    pub fn set_status(&self, chat: &str, id: &str, status: Delivery, at: i64) -> Result<bool> {
+        let Some(column) = stamp_column(status).filter(|_| at > 0) else {
+            return self.set_status_only(chat, id, status);
+        };
+        let changed = self.connection.execute(
+            &format!(
+                "UPDATE messages SET status = MAX(status, ?3),
+                    {column} = CASE WHEN {column} > 0 THEN MIN({column}, ?4) ELSE ?4 END
+                 WHERE chat = ?1 AND id = ?2
+                   AND (status < ?3 OR COALESCE({column}, 0) <= 0 OR {column} > ?4)"
+            ),
+            params![chat, id, status_rank(status), at],
+        )?;
         Ok(changed > 0)
     }
 
@@ -6938,6 +6948,11 @@ pub(crate) mod tests {
                 .expect("status")
         );
         assert!(
+            archive
+                .set_status(chat, "m1", Delivery::Delivered, 400)
+                .expect("late delivery time")
+        );
+        assert!(
             !archive
                 .set_status(chat, "m1", Delivery::Delivered, 600)
                 .expect("status")
@@ -6945,7 +6960,7 @@ pub(crate) mod tests {
         let stored = archive.message(chat, "m1").expect("read").expect("exists");
         assert_eq!(stored.status, Delivery::Read);
         assert_eq!(stored.read_at, Some(500));
-        assert_eq!(stored.delivered_at, None);
+        assert_eq!(stored.delivered_at, Some(400));
         // History replay must not lower an existing Read state.
         archive
             .insert_message(&message(chat, "m1", 100, true), None)

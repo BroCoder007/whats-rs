@@ -2599,13 +2599,13 @@ fn persist_status(archive: &Archive, value: &Value) -> crate::archive::Result<Ve
             }
         {
             // A status-only frame establishes the ticks, not when they happened.
-            if message.status == Delivery::Failed {
-                if !archive.recover_outgoing_status(chat, id, status)? {
-                    continue;
-                }
+            let changed = if message.status == Delivery::Failed {
+                archive.recover_outgoing_status(chat, id, status)?
             } else {
-                message.status = status;
-                archive.insert_message(&message, None)?;
+                archive.set_status_only(chat, id, status)?
+            };
+            if !changed {
+                continue;
             }
             message.status = status;
             events.push(Event::MessageUpdated(Box::new(message)));
@@ -3391,6 +3391,96 @@ mod tests {
         worker.logged_out().unwrap();
         worker.set_account("10000003@s.whatsapp.net").unwrap();
         assert!(!worker.mapping.events(&stop).iter().any(clears_sender));
+    }
+
+    #[test]
+    fn direct_receipt_times_reach_message_info_in_either_frame_order() {
+        for status_first in [true, false] {
+            let archive = Archive::in_memory().unwrap();
+            persist(
+                &archive,
+                &json!({
+                    "event": "messages", "origin": "live",
+                    "messages": [{"chat": CHAT, "id": "sent", "fromMe": true,
+                                  "kind": "text", "text": "Fixture", "status": 2, "ts": 10}],
+                }),
+            )
+            .unwrap();
+            let receipt = |stage: &str, at: i64| {
+                json!({
+                    "event": "receipts",
+                    "updates": [{"chat": CHAT, "id": "sent", "person": CHAT, (stage): at}],
+                })
+            };
+            let row = || archive.message(CHAT, "sent").unwrap().unwrap();
+            for (stage, status, at, expected) in [
+                ("delivered", 3, 15, Delivery::Delivered),
+                ("read", 4, 20, Delivery::Read),
+            ] {
+                let ticks = json!({
+                    "event": "status", "updates": [{"chat": CHAT, "id": "sent", "status": status}],
+                });
+                if status_first {
+                    persist(&archive, &ticks).unwrap();
+                    assert_eq!(row().status, expected);
+                    assert_eq!(row().delivered_at, (status == 4).then_some(15));
+                    assert_eq!(row().read_at, None);
+                }
+                let updates = persist(&archive, &receipt(stage, at)).unwrap();
+                let stored = row();
+                assert_eq!(stored.status, expected);
+                assert_eq!(stored.delivered_at, Some(15));
+                assert_eq!(stored.read_at, (status == 4).then_some(20));
+                assert!(updates.iter().any(|event| {
+                    matches!(event, Event::MessageUpdated(message) if **message == stored)
+                }));
+                assert!(persist(&archive, &ticks).unwrap().is_empty());
+                assert!(persist(&archive, &receipt(stage, at)).unwrap().is_empty());
+                assert!(
+                    persist(&archive, &receipt(stage, at + 1))
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+            // An earlier delivery reported after the read must not undo blue ticks.
+            persist(&archive, &receipt("delivered", 12)).unwrap();
+            persist(&archive, &receipt("read", 18)).unwrap();
+            assert_eq!(row().status, Delivery::Read);
+            assert_eq!(row().delivered_at, Some(12));
+            assert_eq!(row().read_at, Some(18));
+            assert!(archive.receipts(CHAT, "sent").unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn direct_receipt_only_dates_the_reported_stage() {
+        let archive = Archive::in_memory().unwrap();
+        persist(
+            &archive,
+            &json!({
+                "event": "messages", "origin": "history",
+                "messages": [{"chat": CHAT, "id": "sent", "fromMe": true,
+                              "kind": "text", "text": "Fixture", "status": 4, "ts": 10}],
+            }),
+        )
+        .unwrap();
+        let receipt = |delivered, read| {
+            json!({
+                "event": "receipts",
+                "updates": [{"chat": CHAT, "id": "sent", "person": CHAT,
+                             "delivered": delivered, "read": read}],
+            })
+        };
+        assert!(persist(&archive, &receipt(0, -1)).unwrap().is_empty());
+        persist(&archive, &receipt(0, 15)).unwrap();
+        let row = archive.message(CHAT, "sent").unwrap().unwrap();
+        assert_eq!(row.delivered_at, None);
+        assert_eq!(row.read_at, Some(15));
+        persist(&archive, &receipt(12, 0)).unwrap();
+        let row = archive.message(CHAT, "sent").unwrap().unwrap();
+        assert_eq!(row.status, Delivery::Read);
+        assert_eq!(row.delivered_at, Some(12));
+        assert_eq!(row.read_at, Some(15));
     }
 
     #[test]
