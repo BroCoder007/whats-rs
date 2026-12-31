@@ -44,7 +44,7 @@ The bridge disables Baileys' automatic startup queries (`fireInitQueries: false`
 
 ### Chat media
 
-The desktop sends `.webp` attachments as stickers and uses FFmpeg to turn a `.gif` attachment into a silent MP4 (up to 30 seconds). Baileys sends that MP4 with `gifPlayback: true`, preserving the GIF type on receipt. Photos, MP4 videos, GIFs and stickers open in the native viewer; it only browses media already loaded in the current conversation. MP4/GIF playback uses FFmpeg and video sound uses FFplay. The desktop does not include a GIF search service or a sticker-pack picker.
+The desktop sends `.webp` attachments as stickers and uses FFmpeg to turn a `.gif` attachment into a silent MP4 (up to 30 seconds). Baileys sends that MP4 with `gifPlayback: true`, preserving the GIF type on receipt. Photos, MP4 videos, GIFs and stickers open in the native viewer; it only browses media already loaded in the current conversation. MP4/GIF playback uses FFmpeg and video sound uses FFplay. Local GIF attachments work without setup. GIF search is opt-in through GIPHY with a key entered in Settings or a build-time `WHATS_RS_GIPHY_KEY` (no key is committed); it shows loading, empty and error states with retry, attributes results to GIPHY, and is refused while a preview proxy is configured. There is no sticker-pack catalog.
 
 ### Tracking upstream releases
 
