@@ -4,7 +4,7 @@ import { Readable } from 'node:stream';
 import { test } from 'node:test';
 import { createCallManager } from 'baileys-voip';
 import type { WASocket } from 'baileys';
-import { CallCenter } from '../src/calls.ts';
+import { CALL_CONNECTION_FAILED, CallCenter, GROUP_CALLS_NEED_CALL_LINK } from '../src/calls.ts';
 import type { CallManagerLike, MediaLike } from '../src/calls.ts';
 import {
   JpegSplitter, audioCaptureArgs, parseAvfoundationDevices, parseDshowDevices, parsePulseDevices,
@@ -79,12 +79,27 @@ class FakeManager extends EventEmitter {
   places: { jid: string; options: any }[] = [];
   groups: { targets: string[] | string; options: any }[] = [];
   joins: { link: string; options: any }[] = [];
+  callLinks = 0;
+  fail: { place?: Error; group?: Error; join?: Error } = {};
   destroyed = false;
   call = new FakeCall('C1');
   joinCall = new FakeCall('L1', true);
-  async place(jid: string, options: any = {}) { this.places.push({ jid, options }); return this.call; }
-  async placeGroupCall(targets: string[] | string, options: any = {}) { this.groups.push({ targets, options }); return this.call; }
-  async joinCallLink(link: string, options: any = {}) { this.joins.push({ link, options }); return this.joinCall; }
+  async place(jid: string, options: any = {}) {
+    this.places.push({ jid, options });
+    if (this.fail.place) throw this.fail.place;
+    return this.call;
+  }
+  async placeGroupCall(targets: string[] | string, options: any = {}) {
+    this.groups.push({ targets, options });
+    if (this.fail.group) throw this.fail.group;
+    return this.call;
+  }
+  async joinCallLink(link: string, options: any = {}) {
+    this.joins.push({ link, options });
+    if (this.fail.join) throw this.fail.join;
+    return this.joinCall;
+  }
+  async createCallLink() { this.callLinks++; throw new Error('must not be called'); }
   async destroy() { this.destroyed = true; }
 }
 
@@ -429,6 +444,214 @@ test('media failures end the call with a media reason and detail', async () => {
   assert.equal(c.phase, 'ended');
   assert.equal(c.reason, 'media');
   assert.equal(c.detail, 'ice: no route');
+});
+
+async function captureLog(work: () => void | Promise<void>): Promise<string> {
+  let out = '';
+  const original = process.stderr.write;
+  process.stderr.write = ((chunk: string | Uint8Array) => {
+    out += String(chunk);
+    return true;
+  }) as typeof process.stderr.write;
+  try {
+    await work();
+  } finally {
+    process.stderr.write = original;
+  }
+  return out;
+}
+
+test('relay and media setup failure events end place, answer and call-link calls cleanly for immediate retry', async () => {
+  const roster = (callId: string) => ({
+    callId, callCreator: PN, groupJid: GROUP, media: 'audio', connectedLimit: 8,
+    joinable: true, avUpgradable: false, transactionId: 1,
+    participants: [{ jid: LID, state: 'connected', devices: [] }],
+  });
+  const scenarios = [
+    {
+      name: 'place',
+      failure: 'call media failed: mediaSetupFailed (relay transport did not connect within 20s)',
+      group: false,
+      start: async (h: ReturnType<typeof setup>) => {
+        await h.center.place({ chat: PN, video: false });
+        return h.manager.call;
+      },
+    },
+    {
+      name: 'group place',
+      failure: 'call media failed: relayReconnectTimedOut',
+      group: true,
+      start: async (h: ReturnType<typeof setup>) => {
+        h.manager.call = new FakeCall('G1', true);
+        await h.center.place({ chat: GROUP, video: false });
+        h.manager.call.emit('rosterUpdate', roster('G1'));
+        return h.manager.call;
+      },
+    },
+    {
+      name: 'answer',
+      failure: 'call media failed: relayAllocateTimedOut',
+      group: false,
+      start: async (h: ReturnType<typeof setup>) => {
+        const call = new FakeCall('C1');
+        const offer = new FakeOffer('C1', call);
+        h.manager.emit('incoming', offer);
+        await h.center.answer({ id: 'C1', video: false });
+        return call;
+      },
+    },
+    {
+      name: 'call link',
+      failure: 'call media failed: relayAllocateFailed (503)',
+      group: true,
+      start: async (h: ReturnType<typeof setup>) => {
+        h.manager.joinCall = new FakeCall('L1', true);
+        await h.center.joinLink({ link: 'https://call.whatsapp.com/voice/ABC123', video: false });
+        h.manager.joinCall.emit('rosterUpdate', roster('L1'));
+        return h.manager.joinCall;
+      },
+    },
+  ];
+
+  for (const scenario of scenarios) {
+    const h = setup();
+    const call = await scenario.start(h);
+    const before = lastCall(h.live);
+    assert.equal(before.phase !== 'ended', true, scenario.name);
+    if (scenario.group) {
+      assert.ok(before.participants?.length, `${scenario.name} has roster state before the failure`);
+    }
+    const endedBefore = callEvents(h.live).filter(c => c.phase === 'ended').length;
+    call.emit('error', new Error(scenario.failure));
+    const ended = callEvents(h.live).filter(c => c.phase === 'ended');
+    assert.equal(ended.length, endedBefore + 1, `${scenario.name}: one clean end`);
+    const finished = ended.at(-1);
+    assert.equal(finished.reason, 'media', scenario.name);
+    assert.equal(finished.detail, CALL_CONNECTION_FAILED, scenario.name);
+    assert.deepEqual(finished.participants, [], `${scenario.name}: roster state is cleared`);
+    assert.equal(h.media[0]!.destroyed, true, `${scenario.name}: media is released`);
+    assert.equal(call.hangupCalls, 1, `${scenario.name}: engine call is released`);
+
+    h.manager.call = new FakeCall('R1');
+    assert.deepEqual(await h.center.place({ chat: PN, video: false }), { id: 'R1' }, `${scenario.name}: immediate retry`);
+    assert.equal(h.media.at(-1)!.callId, 'R1', `${scenario.name}: retry gets fresh media`);
+    await h.center.hangup({ id: 'R1' });
+  }
+});
+
+test('relay and media setup rejections map to a connectivity message and allow retry', async () => {
+  const place = setup();
+  place.manager.fail.place = new Error('call media failed: mediaSetupFailed (relay transport did not connect within 20s)');
+  await assert.rejects(place.center.place({ chat: PN, video: false }),
+    error => error instanceof Error && error.message === CALL_CONNECTION_FAILED);
+  assert.equal(place.media.length, 0, 'no media starts for a rejected call');
+  place.manager.fail.place = undefined;
+  assert.deepEqual(await place.center.place({ chat: PN, video: false }), { id: 'C1' });
+
+  const group = setup();
+  group.manager.call = new FakeCall('G1', true);
+  group.manager.fail.group = new Error('call media failed: relayAllocateFailed (503)');
+  await assert.rejects(group.center.place({ chat: GROUP, video: false }),
+    error => error instanceof Error && error.message === CALL_CONNECTION_FAILED);
+  group.manager.fail.group = undefined;
+  assert.deepEqual(await group.center.place({ chat: GROUP, video: false }), { id: 'G1' });
+
+  const answer = setup();
+  const first = new FakeCall('C1');
+  const offer = new FakeOffer('C1', first);
+  offer.fail = new Error('call media failed: relayAllocateTimedOut');
+  answer.manager.emit('incoming', offer);
+  await assert.rejects(answer.center.answer({ id: 'C1', video: false }),
+    error => error instanceof Error && error.message === CALL_CONNECTION_FAILED);
+  let ended = lastCall(answer.live);
+  assert.equal(ended.phase, 'ended');
+  assert.equal(ended.reason, 'error');
+  assert.equal(ended.detail, CALL_CONNECTION_FAILED);
+  assert.equal(answer.media.length, 0);
+  await assert.rejects(answer.center.answer({ id: 'C1', video: false }), /no longer ringing/);
+  const second = new FakeOffer('C2', new FakeCall('C2'));
+  answer.manager.emit('incoming', second);
+  await answer.center.answer({ id: 'C2', video: false });
+  assert.equal(second.accepted.length, 1);
+
+  const join = setup();
+  join.manager.fail.join = new Error('call media failed: relayReconnectTimedOut');
+  await assert.rejects(join.center.joinLink({ link: 'https://call.whatsapp.com/voice/ABC123', video: false }),
+    error => error instanceof Error && error.message === CALL_CONNECTION_FAILED);
+  assert.equal(join.media.length, 0);
+  join.manager.fail.join = undefined;
+  assert.deepEqual(await join.center.joinLink({ link: 'https://call.whatsapp.com/voice/ABC123', video: false }), { id: 'L1' });
+});
+
+test('media setup failures log a sanitized reason without identifiers', async () => {
+  const h = setup();
+  await h.center.place({ chat: PN, video: false });
+  const unsafe = await captureLog(() => {
+    h.manager.call.emit('error', new Error('call media failed: mediaSetupFailed (relay 15550002222@s.whatsapp.net token=SECRET)'));
+  });
+  assert.match(unsafe, /call media setup failed: Error: mediaSetupFailed\n/);
+  assert.equal(unsafe.includes('15550002222'), false, unsafe);
+  assert.equal(unsafe.includes('SECRET'), false, unsafe);
+  assert.equal(unsafe.includes('@'), false, unsafe);
+
+  h.manager.call = new FakeCall('C2');
+  await h.center.place({ chat: PN, video: false });
+  const safe = await captureLog(() => {
+    h.manager.call.emit('error', new Error('call media failed: mediaSetupFailed (relay transport did not connect within 20s)'));
+  });
+  assert.match(safe, /call media setup failed: Error: mediaSetupFailed: relay transport did not connect within 20s\n/);
+
+  h.manager.call = new FakeCall('C3');
+  await h.center.place({ chat: PN, video: false });
+  const formatted = await captureLog(() => {
+    h.manager.call.emit('error', new Error('call media failed: mediaSetupFailed (relay 1555-000-2222 relay.example.com)'));
+  });
+  assert.match(formatted, /call media setup failed: Error: mediaSetupFailed\n/);
+  assert.equal(formatted.includes('1555'), false, formatted);
+  assert.equal(formatted.includes('relay.example.com'), false, formatted);
+});
+
+test('a group call 427 refusal gives call-link guidance, cleans up and keeps 1:1 and call-link paths intact', async () => {
+  const log = await captureLog(async () => {
+    const h = setup();
+    h.manager.call = new FakeCall('G1', true);
+    h.manager.fail.group = new Error('group offer rejected with error 427');
+    await assert.rejects(h.center.place({ chat: GROUP, video: false }),
+      error => error instanceof Error && error.message === GROUP_CALLS_NEED_CALL_LINK);
+    assert.match(GROUP_CALLS_NEED_CALL_LINK, /call link/i);
+    assert.equal(h.manager.groups.length, 1);
+    assert.equal(h.manager.joins.length, 0, 'no call link is joined automatically');
+    assert.equal(h.manager.callLinks, 0, 'no call link is created automatically');
+    assert.equal(h.media.length, 0);
+
+    h.manager.fail.group = undefined;
+    assert.deepEqual(await h.center.place({ chat: GROUP, video: false }), { id: 'G1' });
+    assert.equal(h.manager.groups.length, 2, 'group calls can be retried at once');
+    await h.center.hangup({ id: 'G1' });
+
+    const unreadable = setup();
+    unreadable.manager.call = new FakeCall('G2', true);
+    unreadable.manager.fail.group = new Error('call service response failed: missing group-call integer attribute');
+    await assert.rejects(unreadable.center.place({ chat: GROUP, video: false }),
+      error => error instanceof Error && error.message === GROUP_CALLS_NEED_CALL_LINK);
+  });
+  assert.match(log, /group call refused: Error: error 427/);
+
+  const direct = setup();
+  direct.manager.fail.place = Object.assign(new Error('offer rejected with error 427'), { statusCode: 427 });
+  await assert.rejects(direct.center.place({ chat: PN, video: false }), /Could not start the call/);
+  assert.equal(direct.manager.places.length, 1);
+
+  const directMedia = setup();
+  directMedia.manager.fail.place = new Error('call media failed: mediaSetupFailed (camera unavailable)');
+  await assert.rejects(directMedia.center.place({ chat: PN, video: false }),
+    error => error instanceof Error && error.message === CALL_CONNECTION_FAILED);
+
+  const link = setup();
+  link.manager.fail.join = new Error('invalid call link');
+  await assert.rejects(link.center.joinLink({ link: 'https://call.whatsapp.com/voice/BAD', video: false }), /Could not join the call link/);
+  link.manager.fail.join = undefined;
+  assert.deepEqual(await link.center.joinLink({ link: 'https://call.whatsapp.com/voice/ABC123', video: false }), { id: 'L1' });
 });
 
 test('preflight errors do not place a call and leave an incoming offer ringing', async () => {

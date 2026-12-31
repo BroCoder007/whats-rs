@@ -1699,6 +1699,16 @@ pub const CALL_LINKS_OFF: &str = "whats-rs can't join group calls yet: open the 
 /// English catalog key, which the window translates when the worker hands it over as an error.
 pub const GROUP_CALLS_NOT_ENABLED: &str = "WhatsApp hasn't turned on group calls from a computer for your account yet. Ask someone in the group to call it, and answer here.";
 
+/// The bridge's message for a relay/media setup failure. Keep in sync with
+/// `CALL_CONNECTION_FAILED` in bridge/src/calls.ts.
+pub const CALL_CONNECTION_FAILED: &str =
+    "The call's connection failed. Check your internet connection and try again.";
+
+/// The bridge's message when WhatsApp refuses a computer-started group call with 427 and
+/// suggests joining a link instead. Keep in sync with `GROUP_CALLS_NEED_CALL_LINK` in
+/// bridge/src/calls.ts.
+pub const GROUP_CALLS_NEED_CALL_LINK: &str = "WhatsApp hasn't turned on group calls from a computer for your account yet. Ask someone in the group to share a call link to join here, or call from your phone.";
+
 /// Why a group call we started did not go out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroupRefusal {
