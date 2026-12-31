@@ -3528,6 +3528,43 @@ impl Archive {
         Ok(None)
     }
 
+    /// The loaded page can contain only part of an album. Compare against all
+    /// archived members and use transcript order even for a reversed selection.
+    pub(crate) fn forward_album(&self, chat: &str, ids: &[String]) -> Result<Option<Vec<String>>> {
+        if ids.len() < 2 {
+            return Ok(None);
+        }
+        let Some((parent, sender, from_me)) = self.connection.query_row(
+            "SELECT json_extract(content, '$.media.album'), sender, from_me FROM messages
+             WHERE chat = ?1 AND id = ?2 AND json_extract(content, '$.media.album') <> ''",
+            params![chat, ids[0]],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?)),
+        ).optional()? else {
+            return Ok(None);
+        };
+        let mut statement = self.connection.prepare(
+            "SELECT id, sender, from_me FROM messages
+             WHERE chat = ?1 AND json_extract(content, '$.media.album') = ?2
+               AND json_extract(content, '$.kind') IN ('image', 'video')
+               AND NOT COALESCE(json_extract(content, '$.note'), 0)
+             ORDER BY timestamp, COALESCE(history_order, 9223372036854775807), rowid",
+        )?;
+        let mut rows = statement.query(params![chat, parent])?;
+        let mut selected: std::collections::HashSet<_> = ids.iter().map(String::as_str).collect();
+        let mut ordered = Vec::with_capacity(ids.len());
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            if !selected.remove(id.as_str())
+                || row.get::<_, String>(1)? != sender
+                || row.get::<_, bool>(2)? != from_me
+            {
+                return Ok(None);
+            }
+            ordered.push(id);
+        }
+        Ok((ordered.len() == ids.len()).then_some(ordered))
+    }
+
     pub fn message(&self, chat: &str, id: &str) -> Result<Option<Message>> {
         let mut statement = self.connection.prepare(
             "SELECT sender, sender_name, from_me, timestamp, content, status, quoted, reactions, edited, thumbnail, mentions, forwarded, delivered_at, read_at, history_order

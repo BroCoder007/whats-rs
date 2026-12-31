@@ -426,7 +426,8 @@ export interface Methods {
   pollResults: { params: { chat: string; id: string }; result: PollResults };
   sendLocation: { params: { chat: string; id: string; clientId?: string; latitude: number; longitude: number; name?: string; address?: string; fresh?: boolean }; result: { ts: number } };
   react: { params: { chat: string; id: string; emoji: string }; result: null };
-  forward: { params: { chat: string; id: string; to: string }; result: null };
+  /** One id for a single forward, or the complete protocol album in chat order. */
+  forward: { params: { chat: string; to: string } & ({ id: string } | { ids: string[] }); result: null };
   star: { params: { chat: string; id: string; starred: boolean }; result: null };
   /** Pins last 30 days, WhatsApp's longest choice. */
   pin: { params: { chat: string; id: string; pinned: boolean; duration?: PinDuration }; result: null };
