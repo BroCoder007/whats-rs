@@ -2952,8 +2952,48 @@ export class WhatsApp {
     return m;
   }
 
-  async forward({ chat, id, to }: P<'forward'>): R<'forward'> {
-    if (!await this.#live().sendMessage(to, { forward: this.#known(chat, id) }, this.#lasting(to))) throw new Error('not sent');
+  async forward(params: P<'forward'>): R<'forward'> {
+    const sock = this.#live();
+    const { chat, to } = params;
+    const ids = 'ids' in params ? params.ids : [params.id];
+    const members = ids.map(id => this.#known(chat, id));
+    const parent = album(members[0]?.message);
+    let grouped = !!parent && ids.length > 1 && new Set(ids).size === ids.length;
+    let images = 0, videos = 0;
+    for (const member of members) {
+      const content = normalizeMessageContent(member.message);
+      if (viewOnce(member.message) || viewOnce(content)) throw new Error('cannot forward view once');
+      const image = content?.imageMessage, video = content?.videoMessage;
+      if (album(member.message) !== parent || (!image && (!video || video.gifPlayback))) grouped = false;
+      // Keep the uploaded media and caption. Drop the source association and
+      // message secret even for a lone tile forwarded from the viewer.
+      if (image) {
+        member.message = { imageMessage: image };
+        images++;
+      } else if (video) {
+        member.message = { videoMessage: video };
+        videos++;
+      }
+    }
+    // The archived page may be incomplete even when every known tile was
+    // selected. Respect the original parent's counts when it is available.
+    if (grouped && parent) {
+      const original = normalizeMessageContent(this.#raw(chat, parent)?.message)?.albumMessage;
+      if (original && (original.expectedImageCount !== images || original.expectedVideoCount !== videos)) grouped = false;
+    }
+
+    const lasting = this.#lasting(to);
+    let key: WAMessageKey | undefined;
+    if (grouped) {
+      const sent = await sock.sendMessage(to, { album: { expectedImageCount: images, expectedVideoCount: videos } }, lasting);
+      if (!sent?.key.id) throw new Error('album not sent');
+      key = sent.key;
+    }
+    for (const forward of members) {
+      if (this.#live() !== sock) throw new Error('offline');
+      const content: AnyMessageContent = key ? { forward, association: { type: 'MEDIA_ALBUM', parent: key } } : { forward };
+      if (!await sock.sendMessage(to, content, lasting)) throw new Error('not sent');
+    }
     return null;
   }
 

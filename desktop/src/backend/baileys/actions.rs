@@ -104,7 +104,30 @@ pub(super) fn command(
                 w.ui.emit(Event::Error(error));
                 return Ok(None);
             }
+            let blocked = super::chats::blocklist(&w.archive)?.ids;
+            for to in &to_chats {
+                if blocked.as_ref().is_some_and(|ids| ids.contains(to))
+                    || w.archive
+                        .chat(to)?
+                        .is_none_or(|chat| chat.locked || !chat.can_send())
+                {
+                    w.ui.emit(Event::Error(
+                        gettext(w.locale, "A selected chat is no longer writable").into_owned(),
+                    ));
+                    return Ok(None);
+                }
+            }
+            let album = w.archive.forward_album(&from_chat, &messages)?;
             for to in to_chats {
+                if let Some(ids) = &album {
+                    ask(
+                        bridge,
+                        "forward",
+                        json!({ "chat": from_chat, "ids": ids, "to": to }),
+                        Pending::Forward,
+                    );
+                    continue;
+                }
                 for id in &messages {
                     ask(
                         bridge,
@@ -582,6 +605,52 @@ mod tests {
             if message.content == Content::text("Original"))
         );
         assert!(matches!(received.try_recv(), Ok(Event::Stars { ids, .. }) if ids == [ID]));
+    }
+
+    #[test]
+    fn preview_only_groups_a_complete_protocol_album_in_archive_order() {
+        let archive = fixture();
+        for (index, (id, kind, parent)) in [
+            ("a", "image", Some("album")),
+            ("b", "video", Some("album")),
+            ("c", "image", Some("album")),
+            ("d", "image", Some("other")),
+            ("e", "image", None),
+            ("f", "image", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            apply(
+                &archive,
+                json!({ "event": "messages", "origin": "history", "messages": [{
+                    "chat": CHAT, "id": id, "sender": OTHER, "fromMe": false,
+                    "kind": kind, "text": id, "ts": 200 + index, "status": 2,
+                    "album": parent, "media": {}, "forwarded": if id == "b" { 5 } else { 0 },
+                }]}),
+            );
+        }
+        let group = |ids: &[&str]| {
+            archive
+                .forward_album(
+                    CHAT,
+                    &ids.iter().map(|id| id.to_string()).collect::<Vec<_>>(),
+                )
+                .unwrap()
+        };
+        let ordered = group(&["c", "a", "b"]).unwrap();
+        assert_eq!(ordered, ["a", "b", "c"]);
+        assert_eq!(forward_limit(&archive, CHAT, &ordered).unwrap(), 1);
+        for ids in [
+            &["a"][..],
+            &["b", "c"],
+            &["a", "b", "c", "d"],
+            &["a", "b", "c", ID],
+            &["a", "a", "b"],
+            &["e", "f"],
+        ] {
+            assert_eq!(group(ids), None, "{ids:?}");
+        }
     }
 
     #[test]
