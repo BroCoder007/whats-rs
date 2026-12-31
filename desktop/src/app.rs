@@ -375,15 +375,21 @@ impl Conversation {
         // Prepend new older rows, but refresh duplicates too: on-demand
         // history can supply edits and phone ordering absent from our archive.
         let old_len = self.messages.len();
-        let mut positions: HashMap<String, usize> = self
-            .messages
+        // Index only the incoming page. A single live update used to clone
+        // the id of every message loaded in this conversation.
+        let mut positions: HashMap<_, _> = incoming
             .iter()
-            .enumerate()
-            .map(|(index, message)| (message.id.clone(), index))
+            .map(|message| (message.id.clone(), None))
             .collect();
+        for (index, message) in self.messages.iter().enumerate() {
+            if let Some(position) = positions.get_mut(&message.id) {
+                *position = Some(index);
+            }
+        }
         for message in incoming {
-            match positions.get(&message.id) {
-                Some(&index) => {
+            let position = positions.get_mut(&message.id).expect("indexed incoming id");
+            match *position {
+                Some(index) => {
                     let existing = &mut self.messages[index];
                     let media = existing
                         .content
@@ -401,11 +407,12 @@ impl Conversation {
                     }
                 }
                 None => {
-                    positions.insert(message.id.clone(), self.messages.len());
+                    *position = Some(self.messages.len());
                     self.messages.push(message);
                 }
             }
         }
+        drop(positions);
         if older {
             let added = self.messages.len() - old_len;
             self.messages.rotate_right(added);
@@ -414,8 +421,11 @@ impl Conversation {
     }
 
     fn sort(&mut self) {
-        self.messages
-            .sort_by_key(|message| (message.timestamp, message.history_order.unwrap_or(i64::MAX)));
+        let order =
+            |message: &Message| (message.timestamp, message.history_order.unwrap_or(i64::MAX));
+        if !self.messages.is_sorted_by_key(order) {
+            self.messages.sort_by_key(order);
+        }
     }
 
     pub fn message_mut(&mut self, id: &str) -> Option<&mut Message> {

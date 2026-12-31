@@ -7,7 +7,7 @@ use super::widgets;
 use crate::app::App;
 use crate::bidi::PainterExt as _;
 use crate::i18n::{gettext, ngettext};
-use crate::model::{Action, Delivery, Message, MessageReceipts, Recipient};
+use crate::model::{Action, ChatKind, Delivery, MessageReceipts, Recipient};
 use crate::theme::{self, Icon, Palette};
 
 pub fn show(app: &mut App, ui: &mut egui::Ui, chat: &str, id: &str) {
@@ -35,12 +35,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, chat: &str, id: &str) {
             }
         });
     });
-    let Some(message) = app
-        .conversations
-        .get(chat)
-        .and_then(|c| c.message(id))
-        .cloned()
-    else {
+    let Some(message) = app.conversations.get(chat).and_then(|c| c.message(id)) else {
         widgets::rich_text(
             ui,
             &gettext(locale, "This message is no longer available."),
@@ -49,6 +44,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, chat: &str, id: &str) {
         );
         return;
     };
+    // Keep only what the dialog draws. A message can also own a thumbnail,
+    // quoted content and reactions, none of which need copying on repaint.
+    let kind = ChatKind::from_id(chat);
+    let delivery = super::conversation::display_delivery(
+        message.status,
+        message.from_me,
+        kind,
+        app.account_receipts_off,
+    );
+    let summary = message.content.summary_in(locale);
+    let (sent, delivered_at, read_at) = (message.timestamp, message.delivered_at, message.read_at);
     // Everything below the title scrolls together, and only once the dialog
     // is as tall as poll results can grow, so a short list shows in full.
     let height = widgets::dialog_scroll_height(ui);
@@ -60,7 +66,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, chat: &str, id: &str) {
         .auto_shrink([false, true])
         .show(ui, |ui| {
             ui.add_space(8.0);
-            receipts(app, ui, chat, id, &message);
+            preview(ui, &palette, &summary, sent, delivery);
+            if kind == ChatKind::Group {
+                group_receipts(app, ui, chat, id);
+            } else {
+                direct(app, ui, delivery, delivered_at, read_at);
+            }
             // The list ends clear of the dialog's edge rather than on it.
             ui.add_space(8.0);
         });
@@ -71,47 +82,30 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, chat: &str, id: &str) {
     });
 }
 
-/// The message, then who received, read, or played it.
-fn receipts(app: &mut App, ui: &mut egui::Ui, chat: &str, id: &str, message: &Message) {
-    let palette = app.palette;
-    let delivery = super::conversation::display_delivery(
-        message.status,
-        message.from_me,
-        crate::model::ChatKind::from_id(chat),
-        app.account_receipts_off,
-    );
-    preview(ui, &palette, app.locale, message, delivery);
-    if crate::model::ChatKind::from_id(chat) != crate::model::ChatKind::Group {
-        direct(app, ui, message);
-        return;
-    }
+fn group_receipts(app: &mut App, ui: &mut egui::Ui, chat: &str, id: &str) {
+    // Looking up avatars needs mutable access to the app. Move the snapshot
+    // out for that call instead of cloning every recipient each frame.
     let Some(receipts) = app
         .message_receipts
-        .clone()
-        .filter(|receipts| receipts.chat == chat && receipts.message == id)
+        .take_if(|receipts| receipts.chat == chat && receipts.message == id)
     else {
         widgets::rich_text(
             ui,
             &gettext(app.locale, "Loading…"),
             theme::regular(13.0),
-            palette.secondary,
+            app.palette.secondary,
         );
         return;
     };
     group(app, ui, &receipts);
+    app.message_receipts = Some(receipts);
 }
 
 /// The message as its bubble shows it, shortened to a few lines.
-fn preview(
-    ui: &mut egui::Ui,
-    palette: &Palette,
-    locale: crate::i18n::Locale,
-    message: &Message,
-    delivery: Delivery,
-) {
+fn preview(ui: &mut egui::Ui, palette: &Palette, summary: &str, sent: i64, delivery: Delivery) {
     let text = widgets::line(
         ui,
-        &message.content.summary_in(locale),
+        summary,
         theme::regular(14.0),
         palette.text,
         (ui.available_width() * 0.85 - 24.0).max(1.0),
@@ -126,7 +120,7 @@ fn preview(
         |ui| {
             // Room for the tail, which reaches out past the bubble's side.
             ui.add_space(widgets::TAIL_WIDTH);
-            bubble(ui, palette, message, text, width, delivery);
+            bubble(ui, palette, sent, text, width, delivery);
         },
     );
 }
@@ -134,7 +128,7 @@ fn preview(
 fn bubble(
     ui: &mut egui::Ui,
     palette: &Palette,
-    message: &Message,
+    sent: i64,
     text: widgets::Line,
     width: f32,
     delivery: Delivery,
@@ -145,7 +139,7 @@ fn bubble(
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
             let clock = ui.painter().bidi_layout_no_wrap(
-                crate::util::clock(message.timestamp),
+                crate::util::clock(sent),
                 theme::regular(11.5),
                 palette.secondary,
             );
@@ -184,15 +178,15 @@ fn bubble(
 }
 
 /// A direct chat's single recipient: the times its ticks turned.
-fn direct(app: &App, ui: &mut egui::Ui, message: &Message) {
+fn direct(
+    app: &App,
+    ui: &mut egui::Ui,
+    delivery: Delivery,
+    delivered_at: Option<i64>,
+    read_at: Option<i64>,
+) {
     let palette = app.palette;
     let locale = app.locale;
-    let delivery = super::conversation::display_delivery(
-        message.status,
-        message.from_me,
-        crate::model::ChatKind::from_id(&message.chat),
-        app.account_receipts_off,
-    );
     let read = matches!(delivery, Delivery::Read | Delivery::Played);
     let delivered = read || delivery == Delivery::Delivered;
     let label = if delivery == Delivery::Played {
@@ -204,7 +198,7 @@ fn direct(app: &App, ui: &mut egui::Ui, message: &Message) {
         (
             label,
             read,
-            message.read_at,
+            read_at,
             if read {
                 palette.read
             } else {
@@ -214,7 +208,7 @@ fn direct(app: &App, ui: &mut egui::Ui, message: &Message) {
         (
             gettext(locale, "Delivered"),
             delivered,
-            message.delivered_at,
+            delivered_at,
             palette.secondary,
         ),
     ];

@@ -772,6 +772,9 @@ impl<'a> Worker<'a> {
                             return Ok(Action::Retry);
                         }
                     };
+                    // A history frame can contain hundreds of thumbnails.
+                    // Release the encoded line before decoding their contents.
+                    drop(line);
                     if let Some(id) = value["id"].as_u64() {
                         let method = bridge
                             .methods
@@ -2397,12 +2400,17 @@ fn persist(archive: &Archive, value: &Value) -> crate::archive::Result<Vec<Event
     // Durable state belongs to the archive, including receipts that precede
     // their messages. Avoid retaining a second copy of the account's history
     // in Mapping; its live instance holds the watched chat's typing state.
-    let mapped = baileys_mapping::events(value);
-    let unread: std::collections::HashSet<_> = mapped
-        .iter()
+    // Notifications use the stored rows below. Retain only the ids from the
+    // mapper's copies so their message bodies and thumbnails can drop now.
+    let mut unread: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
+    let mapped: Vec<_> = baileys_mapping::events(value)
+        .into_iter()
         .filter_map(|event| match event {
-            Event::Incoming { chat, message, .. } => Some((chat.clone(), message.id.clone())),
-            _ => None,
+            Event::Incoming { chat, message, .. } => {
+                unread.entry(chat).or_default().insert(message.id);
+                None
+            }
+            event => Some(event),
         })
         .collect();
     for event in mapped {
@@ -2430,8 +2438,9 @@ fn persist(archive: &Archive, value: &Value) -> crate::archive::Result<Vec<Event
                 archive.ensure_chat(&chat, crate::model::phone_of(&chat).unwrap_or(&chat))?;
                 privacy::protect(archive, &chat)?;
                 let origin = value["origin"].as_str();
+                let unread_ids = unread.get(&chat);
                 let mut incoming = Vec::new();
-                let mut stored = Vec::new();
+                let mut stored = Vec::with_capacity(messages.len());
                 for mut message in messages {
                     let previous = archive.message(&chat, &message.id)?;
                     let is_new = previous.is_none();
@@ -2448,22 +2457,21 @@ fn persist(archive: &Archive, value: &Value) -> crate::archive::Result<Vec<Event
                         if is_new && matches!(origin, Some("live" | "offline")) {
                             chats::unarchive_for_message(archive, &chat, row.timestamp)?;
                         }
-                        if is_new && unread.contains(&(chat.clone(), row.id.clone())) {
+                        if is_new && unread_ids.is_some_and(|ids| ids.contains(&row.id)) {
                             incoming.push(row.clone());
                         }
                         stored.push(row);
                     }
                 }
-                if let Some(chat_row) = archive.chat(&chat)? {
+                if let Some(mut chat_row) = archive.chat(&chat)? {
                     if !incoming.is_empty() {
                         archive.set_unread(
                             &chat,
                             chat_row.unread.saturating_add(incoming.len() as u32),
                         )?;
+                        chat_row = archive.chat(&chat)?.unwrap_or(chat_row);
                     }
-                    output.push(Event::ChatUpdated(Box::new(
-                        archive.chat(&chat)?.unwrap_or(chat_row),
-                    )));
+                    output.push(Event::ChatUpdated(Box::new(chat_row)));
                 }
                 output.push(Event::Messages {
                     chat: chat.clone(),

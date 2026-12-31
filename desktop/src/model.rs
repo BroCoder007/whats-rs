@@ -3740,10 +3740,10 @@ impl MessageReceipts {
         let mut rows: Vec<_> = self
             .recipients
             .iter()
-            .filter_map(|recipient| Some((at(recipient)?, recipient)))
+            .filter(|recipient| at(recipient).is_some())
             .collect();
-        rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
-        rows.into_iter().map(|(_, recipient)| recipient).collect()
+        rows.sort_unstable_by(|a, b| at(b).cmp(&at(a)).then_with(|| a.id.cmp(&b.id)));
+        rows
     }
 }
 
