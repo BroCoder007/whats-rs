@@ -104,8 +104,113 @@ function endDetail(reason: CallEndReason | undefined): string | undefined {
   return [reason.reason, reason.detail].filter(Boolean).join(': ') || undefined;
 }
 
-function callError(error: unknown, fallback: string): Error {
-  const message = error instanceof Error ? error.message : String(error);
+/**
+ * The desktop mirrors this message to translate and show it. Keep it in sync
+ * with `CALL_CONNECTION_FAILED` in desktop/src/calls.rs.
+ */
+export const CALL_CONNECTION_FAILED = "The call's connection failed. Check your internet connection and try again.";
+
+/**
+ * A 427 refusal is WhatsApp withholding computer-started group calls for this
+ * account, not a network fault (WhiskeySockets/Baileys#3073). The desktop
+ * mirrors this message as `GROUP_CALLS_NEED_CALL_LINK`.
+ */
+export const GROUP_CALLS_NEED_CALL_LINK = "WhatsApp hasn't turned on group calls from a computer for your account yet. Ask someone in the group to share a call link to join here, or call from your phone.";
+
+const MEDIA_FAILURE = /(mediaSetupFailed|relayAllocateTimedOut|relayAllocateFailed|relayReconnectTimedOut)\b(?:\s*\(([\s\S]*)\))?/i;
+const MEDIA_SETUP_PHRASES = /relay transport did not connect|relay transport connect failed|relay connect failed|relay setup failed|media session setup failed|group media setup failed|call setup failed|relay reconnect timed out|relay allocation (?:timed out|failed)|(?:^|:\s*)(?:setup_failed|relay_disconnected)\b/i;
+
+interface MediaFailure {
+  /** The engine's event name, safe for logs. */
+  code: string;
+  /** User-facing guidance; never upstream detail. */
+  message: string;
+  /** Sanitized diagnostic for the log line. */
+  log: string;
+}
+
+function errorText(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (error && typeof error === 'object') {
+    const value = error as { reason?: unknown; detail?: unknown; message?: unknown };
+    if (typeof value.message === 'string') return value.message;
+    return [value.reason, value.detail].filter(item => typeof item === 'string' && item).join(': ');
+  }
+  return error == null ? '' : String(error);
+}
+
+/** Keeps only a bounded, plain reason with no JIDs, URLs, tokens or phone numbers. */
+function safeMediaDetail(text: string): string | undefined {
+  const clean = text.replace(/[\s]+/g, ' ').trim().slice(0, 140);
+  if (!clean) return undefined;
+  if (/@|:\/\/|www\.|[A-Za-z0-9_+/=-]{24,}|(?:\d[\s().-]*){6,}|\b(?:[a-z0-9-]+\.)+[a-z]{2,}\b|\b(?:token|secret|password|passwd|bearer|authorization|api[_-]?key)\b|[A-Za-z]:[\\/]|[\p{Cc}\p{Cf}]/iu.test(clean)) {
+    return undefined;
+  }
+  return clean;
+}
+
+/**
+ * Recognizes the relay/media setup failures baileys-voip reports (#3212):
+ * `mediaSetupFailed`, `relayAllocateTimedOut`, `relayAllocateFailed` and
+ * `relayReconnectTimedOut`. The transport/timeout fix itself is upstream/network.
+ */
+function mediaFailure(error: unknown): MediaFailure | undefined {
+  const text = errorText(error);
+  if (!text) return undefined;
+  const named = MEDIA_FAILURE.exec(text);
+  if (named) {
+    const code = named[1]!;
+    const detail = safeMediaDetail(named[2] ?? '');
+    return {
+      code,
+      message: CALL_CONNECTION_FAILED,
+      log: detail ? `${code}: ${detail}` : code,
+    };
+  }
+  if (MEDIA_SETUP_PHRASES.test(text)) {
+    const reason = text.replace(/^.*?:\s*call media failed:\s*/i, '').trim();
+    const detail = safeMediaDetail(reason);
+    return {
+      code: 'mediaSetupFailed',
+      message: CALL_CONNECTION_FAILED,
+      log: detail ? `mediaSetupFailed: ${detail}` : 'mediaSetupFailed',
+    };
+  }
+  return undefined;
+}
+
+function statusCode(error: unknown): number | undefined {
+  if (!(error instanceof Error)) return undefined;
+  const candidate = error as Error & { code?: unknown; statusCode?: unknown; output?: { statusCode?: unknown } };
+  for (const value of [candidate.code, candidate.statusCode, candidate.output?.statusCode]) {
+    if (typeof value === 'number' && Number.isInteger(value)) return value;
+  }
+  return undefined;
+}
+
+/** WhatsApp refuses a computer-started group offer with error 427 when the account/server gate is off. */
+function isGroupOffer427(error: unknown, group: boolean): boolean {
+  if (!group) return false;
+  const message = errorText(error);
+  if (statusCode(error) === 427) return true;
+  return /\boffer rejected with error 427\b/i.test(message)
+    || /\bgroup offer rejected with error 427\b/i.test(message)
+    || /\bgroup call not enabled\b/i.test(message)
+    || /\bmissing group-call integer attribute\b/i.test(message)
+    || (/\b427\b/.test(message) && /group|offer|reject/i.test(message));
+}
+
+function callError(error: unknown, fallback: string, group = false): Error {
+  const message = errorText(error);
+  const media = mediaFailure(error);
+  if (media) {
+    log('warn', 'call media setup failed', new Error(media.log));
+    return new Error(media.message);
+  }
+  if (isGroupOffer427(error, group)) {
+    log('warn', 'group call refused', new Error('error 427'));
+    return new Error(GROUP_CALLS_NEED_CALL_LINK);
+  }
   if (/ffmpeg|ffplay|microphone|camera|already in a call|no longer ringing|already ended/i.test(message)) {
     return error instanceof Error ? error : new Error(message);
   }
@@ -246,14 +351,15 @@ export class CallCenter {
       }
       if (this.#destroyed) throw new Error('Calls are not available right now.');
       if (this.#calls.size || this.#offers.size) throw new Error('You are already in a call.');
+      const group = chat.endsWith('@g.us');
       let call: VoipCall;
       try {
-        call = chat.endsWith('@g.us')
+        call = group
           ? await this.#manager.placeGroupCall(chat, { video })
           : await this.#manager.place(chat, { video });
       } catch (error) {
         if (this.#destroyed) throw new Error('Calls are not available right now.');
-        throw callError(error, 'Could not start the call. Check your connection and try again.');
+        throw callError(error, 'Could not start the call. Check your connection and try again.', group);
       }
       if (this.#destroyed || this.#calls.size || this.#offers.size) {
         const unavailable = this.#destroyed;
@@ -580,7 +686,21 @@ export class CallCenter {
     const tracked: Tracked = { call, info, videoStopped: false, pendingUpgrade: false, mediaChange: Promise.resolve() };
     this.#calls.set(call.id, tracked);
     call.on('stateChange', () => this.#changed(tracked));
-    call.on('error', (error: unknown) => log('warn', 'call media', error));
+    call.on('error', (error: unknown) => {
+      if (this.#calls.get(call.id) !== tracked) return;
+      const failure = mediaFailure(error);
+      if (failure) {
+        log('warn', 'call media setup failed', new Error(failure.log));
+        this.#fail(tracked, 'media', failure.message);
+        return;
+      }
+      if (isGroupOffer427(error, tracked.info.group)) {
+        log('warn', 'group call refused', new Error('error 427'));
+        this.#fail(tracked, 'error', GROUP_CALLS_NEED_CALL_LINK);
+        return;
+      }
+      log('warn', 'call media', error);
+    });
     call.on('videoUpgradeRequest', () => {
       if (this.#calls.get(call.id) !== tracked || tracked.info.phase === 'ended') return;
       if (tracked.info.videoOn) return;
@@ -729,8 +849,17 @@ export class CallCenter {
     tracked.info.muted = call.muted;
     if (phase === 'active' && tracked.info.since === undefined) tracked.info.since = this.#now();
     if (phase === 'ended') {
-      tracked.info.reason = endReason(call.state.endReason);
-      tracked.info.detail = endDetail(call.state.endReason);
+      const end = call.state.endReason;
+      const failure = mediaFailure(end);
+      if (failure) {
+        // The engine reported a media/relay setup failure in its end state
+        // without a separate error event; give it the same clear message.
+        log('warn', 'call media setup failed', new Error(failure.log));
+        this.#fail(tracked, 'media', failure.message);
+        return;
+      }
+      tracked.info.reason = endReason(end);
+      tracked.info.detail = endDetail(end);
       tracked.info.videoOn = false;
       tracked.info.upgrade = false;
       tracked.pendingUpgrade = false;
@@ -738,6 +867,25 @@ export class CallCenter {
       return;
     }
     this.#emitCall(tracked);
+  }
+
+  /** Ends a call the engine failed, clearing media and roster state so a retry can start at once. */
+  #fail(tracked: Tracked, reason: string, detail: string) {
+    if (this.#calls.get(tracked.call.id) !== tracked) return;
+    tracked.info.phase = 'ended';
+    tracked.info.reason = reason;
+    tracked.info.detail = detail;
+    tracked.info.videoOn = false;
+    tracked.info.upgrade = false;
+    tracked.info.remoteVideo = false;
+    tracked.info.participants = [];
+    tracked.pendingUpgrade = false;
+    this.#finish(tracked);
+    try {
+      void Promise.resolve(tracked.call.hangup()).catch(error => log('warn', 'hanging up failed call', error));
+    } catch (error) {
+      log('warn', 'hanging up failed call', error);
+    }
   }
 
   #finish(tracked: Tracked) {

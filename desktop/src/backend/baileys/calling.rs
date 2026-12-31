@@ -501,8 +501,22 @@ fn update_call(w: &mut Worker<'_>, info: &Value) {
     apply_roster(call, info, w.me.as_deref());
     apply_devices(call, info);
     if phase == CallPhase::Ended {
+        let failure = info["detail"]
+            .as_str()
+            .filter(|detail| {
+                matches!(
+                    info["reason"].as_str(),
+                    Some("media" | "error" | "connection")
+                ) && (*detail == crate::calls::CALL_CONNECTION_FAILED
+                    || *detail == crate::calls::GROUP_CALLS_NEED_CALL_LINK)
+            })
+            .map(str::to_owned);
         let call = w.calling.current.take().unwrap();
+        let announce = !call.cancelled() && call.stop.is_none();
         finish(w, call, true);
+        if announce && let Some(detail) = failure {
+            w.ui.emit(Event::Error(detail));
+        }
     } else if call.update != previous && call.stop.is_none() && !call.cancelled() {
         let update = call.update.clone();
         publish(w, update);
@@ -863,6 +877,7 @@ mod tests {
 
     const PEER: &str = "15550000001@s.whatsapp.net";
     const SELF: &str = "15550000002@s.whatsapp.net";
+    const GROUP: &str = "120363000000000009@g.us";
 
     fn fixture() -> (Ui, std::sync::mpsc::Receiver<Event>) {
         let (events, received) = std::sync::mpsc::channel();
@@ -1062,6 +1077,61 @@ mod tests {
             w.calling.current.as_ref().unwrap().stop.unwrap().method,
             "decline"
         );
+    }
+
+    #[test]
+    fn a_group_427_refusal_clears_placement_and_shows_call_link_guidance() {
+        let (ui, received) = fixture();
+        let mut w = worker(&ui);
+        let generation = calls::next_generation();
+        let mut placing = CallUpdate::placing(generation, GROUP.to_owned(), false);
+        placing.group = Some(GroupCall::default());
+        w.calling.current = Some(LiveCall::new(placing));
+        response(
+            &mut w,
+            Pending::Start(generation),
+            &json!({ "error": crate::calls::GROUP_CALLS_NEED_CALL_LINK }),
+        )
+        .unwrap();
+        let events: Vec<_> = received.try_iter().collect();
+        assert!(matches!(
+            events.as_slice(),
+            [Event::Call(update), Event::Error(reason)]
+                if update.phase == CallPhase::Failed
+                    && update.outcome == Some(CallOutcome::Failed)
+                    && reason == crate::calls::GROUP_CALLS_NEED_CALL_LINK
+        ));
+        assert!(
+            w.calling.current.is_none(),
+            "the failed placement is released so a retry can start"
+        );
+    }
+
+    #[test]
+    fn a_media_setup_failure_event_shows_its_connectivity_message() {
+        let (ui, received) = fixture();
+        let mut w = worker(&ui);
+        let generation = 42;
+        let mut call =
+            LiveCall::new(CallUpdate::placing(generation, PEER.to_owned(), false));
+        call.id = Some("mediafail".to_owned());
+        w.calling.current = Some(call);
+        let mut ended = outgoing("mediafail", "ended");
+        ended["call"]["reason"] = json!("media");
+        ended["call"]["detail"] = json!(crate::calls::CALL_CONNECTION_FAILED);
+        event(&mut w, &ended);
+        let events: Vec<_> = received.try_iter().collect();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Event::Call(update)
+                if update.phase == CallPhase::Failed
+                    && update.outcome == Some(CallOutcome::Failed)
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Event::Error(reason) if reason == crate::calls::CALL_CONNECTION_FAILED
+        )));
+        assert!(w.calling.current.is_none());
     }
 
     #[test]

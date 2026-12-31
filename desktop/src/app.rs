@@ -7178,6 +7178,16 @@ impl App {
                         "WhatsApp hasn't turned on group calls from a computer for your account yet. Ask someone in the group to call it, and answer here.",
                     )
                     .into_owned(),
+                    crate::calls::CALL_CONNECTION_FAILED => crate::i18n::gettext(
+                        self.locale,
+                        "The call's connection failed. Check your internet connection and try again.",
+                    )
+                    .into_owned(),
+                    crate::calls::GROUP_CALLS_NEED_CALL_LINK => crate::i18n::gettext(
+                        self.locale,
+                        "WhatsApp hasn't turned on group calls from a computer for your account yet. Ask someone in the group to share a call link to join here, or call from your phone.",
+                    )
+                    .into_owned(),
                     crate::calls::CALL_LINKS_OFF => crate::i18n::gettext(
                         self.locale,
                         "whats-rs can't join group calls yet: open the link on your phone.",
