@@ -11,6 +11,7 @@ The [7.3.1 release](https://baileys.wiki/release-notes/v7-3-1) is the current np
 - The same guide documents `keepStarred: true`. The installed `lib/Utils/chat-utils.js` hardcodes the destructive clear flag, so never send a remote keep-starred clear on this pin. Verify the generated flag in an offline test before enabling it. Synced keep-starred clear and remote `chats.clear` handling are candidate-only.
 - [Communities](https://baileys.wiki/features/communities): `communityJoinGroup` is in upstream source but absent from the installed socket and available only in the candidate bridge. Distinguish pending approval from confirmed membership when enabling this API.
 - Sticker favorite/recent app-state events and `call-log.sync` are candidate-only. Both builds support durable message IDs through the bridge send journal and inbound `chats.lock`. Chat lock/unlock mutation, an authoritative unlocked snapshot, a motion-photo send helper, call-log clear or full sync, and a favorites getter are unavailable in both builds.
+- **LID mappings (partially blocked upstream):** Baileys writes `lid-mapping` rows to the SQLite auth state in paths that do not emit `lid-mapping.update` (for example decrypted message alternates and linked-profile updates). whats-rs backfills validated forward and reverse rows on open/attach and asks Baileys' mapping store when a message or reaction encounters an unresolved LID, but upstream still does not announce every write; without a stored mapping or alternate JID, the chat stays a stable `@lid` chat until one arrives.
 
 ### Isolated upstream experiment
 
@@ -43,7 +44,7 @@ The bridge disables Baileys' automatic startup queries (`fireInitQueries: false`
 
 ### Chat media
 
-The desktop sends `.webp` attachments as stickers and uses FFmpeg to turn a `.gif` attachment into a silent MP4 (up to 30 seconds). Baileys sends that MP4 with `gifPlayback: true`, preserving the GIF type on receipt. Photos, MP4 videos, GIFs and stickers open in the native viewer; it only browses media already loaded in the current conversation. MP4/GIF playback uses FFmpeg and video sound uses FFplay. The desktop does not include a GIF search service or a sticker-pack picker.
+The desktop sends `.webp` attachments as stickers and uses FFmpeg to turn a `.gif` attachment into a silent MP4 (up to 30 seconds). Baileys sends that MP4 with `gifPlayback: true`, preserving the GIF type on receipt. Photos, MP4 videos, GIFs and stickers open in the native viewer; it only browses media already loaded in the current conversation. MP4/GIF playback uses FFmpeg and video sound uses FFplay. Local GIF attachments work without setup. GIF search is opt-in through GIPHY with a key entered in Settings or a build-time `WHATS_RS_GIPHY_KEY` (no key is committed); it shows loading, empty and error states with retry, attributes results to GIPHY, and is refused while a preview proxy is configured. There is no sticker-pack catalog.
 
 ### Tracking upstream releases
 

@@ -1,5 +1,58 @@
 # Performance measurements
 
+## Current desktop app (1.0.0)
+
+The current app is the `desktop/` egui window with WhatsApp handled by a
+bundled Node.js/Baileys bridge. On Windows it runs as two processes:
+`whats-rs.exe` plus its `node.exe` child, so compare their combined total with
+a single-process client.
+
+### Measured on Windows (synthetic, offline)
+
+- **Build:** release binary from `main` (`e06934c`), built with
+  `cargo build --locked --release --bin whats-rs`; bridge built from `bridge/`
+  with `npm run build` using Node.js 26.3.1 and Baileys 7.3.1.
+- **Machine:** Windows 11 x64 (`10.0.26300.0`), Rust 1.96.0, Node.js 26.3.1.
+- **State:** idle, unpaired empty `DAK_DATA` profile: window ready, bridge
+  started and waiting for a link, no chat history, no call active. Synthetic
+  and offline; no WhatsApp account was linked.
+- **Method:** three fresh runs. After the window and bridge were ready, waited
+  ten seconds and took five samples one second apart through PowerShell
+  (`WorkingSet64`, `PrivateMemorySize64` and the `Working Set - Private`
+  performance counter). The table is the median of the three run medians
+  (combined private working set across runs: 137.5–146.1 MiB).
+
+| Metric (MiB) | `whats-rs.exe` | `node.exe` bridge | Combined |
+|---|---:|---:|---:|
+| Private working set (Task Manager "Memory") | 85.2 | 54.4 | **139.7** |
+| Working set (includes shared / file-backed pages) | 136.1 | 101.1 | 237.5 |
+| Private bytes (committed) | 159.4 | 319.3 | 478.1 |
+
+### Compared with ZapFast
+
+whats-rs's interface is imported from [ZapFast](https://github.com/crmne/zapfast),
+which runs its WhatsApp engine (`whatsapp-rust`) inside the same Rust process.
+whats-rs runs WhatsApp in the Node.js/Baileys child process instead, so its
+total is the sum of both processes.
+
+ZapFast's [published benchmarks](https://zapfast.rocks/benchmarks/) (Arch Linux,
+Hyprland, 1280 × 800, linked account with real chats, median of four paired
+runs, 15 September 2026) report **150.0 MB** idle PSS (143.1 MiB) for ZapFast
+0.13.1 and about **200 MB** idle for 0.16. That is a different OS, metric (PSS
+vs Windows working set/private working set) and profile state (linked chats vs
+our empty unpaired profile), so this is a ballpark rather than a like-for-like
+benchmark. Our synthetic combined private working set (about 140 MiB) is in
+the same range as ZapFast's published idle figures; our combined working set
+including shared pages is higher (about 238 MiB). Linked history, media and
+calls add memory to both apps.
+
+`Private working set` is the number Windows Task Manager shows in its Memory
+column and the most useful figure for comparing desktop clients on Windows.
+Numbers vary with Windows version, display scale, theme, open chats, history
+size and connection state.
+
+## First client (1.0.0-rc, removed after 1.0.0)
+
 > These numbers are from the first client (`1.0.0-rc`), which was removed after
 > 1.0.0. They do not describe the current app.
 

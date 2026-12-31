@@ -18,13 +18,16 @@ import makeWASocket, {
 } from 'baileys';
 import type { AnyMessageContent, Chat as WAChat, Contact as WAContact, GroupMetadata, ReconnectContext, WAMessage, WAMessageKey, WASocket, WAUrlInfo } from 'baileys';
 import { CallCenter, voipManager } from './calls.ts';
+import { readPinnedChats } from './chat-pins.ts';
 import { callHistoryMessage, callHistoryRecord, inlineCallHistory } from './call-history.ts';
 import { checkNumber, contactContent, savePerson } from './contacts.ts';
 import { browseCommunities, editGroup, groupAccess, groupCall, GroupFailure, groupId, groupLink, groupSnapshot, inspectCommunitySubgroup, inviteCode, invitePreview, memberIds, originalGroupInvite, privateGroupInvite, privateInviteAddress, supportsCommunityJoin } from './groups.ts';
 import { gifToMp4, listCallDevices, waveform } from './media.ts';
 import { actionableContent, interactiveButtons } from './interactive.ts';
-import { album, body, forwarded, hasEveryoneToken, mentions, message, messageEphemeral, muteSeconds, num, preview, status, stickerSound, textPoll, viewOnce } from './convert.ts';
+import { album, body, forwarded, hasEveryoneToken, mentions, message, messageEphemeral, muteSeconds, num, pinMillis, preview, scheduledPlaceholder, status, stickerSound, textPoll, viewOnce } from './convert.ts';
+import { hdChild } from './hd.ts';
 import { isMotionPhoto, motionChild } from './motion.ts';
+import { lidAliasesFromKeys, readLidAliasesFromSqlite, type LidAliasPair, type LidMappingKeys } from './lid-aliases.ts';
 import { log, waLogger } from './log.ts';
 import { previewProxyAgent } from './preview-proxy.ts';
 import type { Receipt, Chat, Contact, DurableEvent, LiveEvent, Link, Message, Methods, Poll, PollResults, Story } from './protocol.ts';
@@ -36,6 +39,7 @@ import { STATUS_CHAT, statusAudience, statusHistory, statusSender, statusStory, 
 import { stickerPackContent, stickerPackFiles } from './sticker-packs.ts';
 import { stickerFavoritePatch, stickerFavoriteSync, stickerRecentRemovedSync } from './sticker-favorites.ts';
 import { parseAbProps, parseDisappearingMode } from './startup.ts';
+import { createScheduledMessageCache } from './scheduled-cache.ts';
 import { Store, type SendAttempt } from './store.ts';
 
 type Auth = Awaited<ReturnType<typeof useSqliteAuthState>>;
@@ -207,12 +211,16 @@ export class WhatsApp {
   #communitySubgroupJoins = new WeakMap<WASocket, Set<string>>();
   /** Last reaction state emitted per chat/message/sender, so buffered copies and own-send echoes do not repeat events. */
   #reactions = new Map<string, string>();
+  /** Hidden scheduled placeholders (and unscheduled ids), so their later delete leaves no visible frame. */
+  #hiddenScheduled = new Map<string, number>();
   #photoCache?: { entries: Record<string, PhotoCacheEntry> };
   #photoGen = 0;
   #photoInflight = new Map<string, Promise<{ path: string | null }>>();
   #photoActive = 0;
   #photoWaiters: ((granted: boolean) => void)[] = [];
   #business = new Map<string, string>();
+  /** Unresolved LIDs with an in-flight lookup through Baileys' mapping store. */
+  #lidLookups = new Set<string>();
   /** When each chat's presence was last requested, so periodic refreshes re-subscribe. */
   #watchedAt = new Map<string, number>();
   /**
@@ -244,6 +252,9 @@ export class WhatsApp {
   #statusPrivacy?: proto.SyncActionValue.IStatusPrivacyAction;
   #statusContacts = new Set<string>();
   #statusConnection = 0;
+  /** Chats whose pin changed on this socket. The one-time pin read must not undo that. */
+  #livePins = new Set<string>();
+  #readingPins?: WASocket;
   #observedChatLocks = new Set<string>();
   #chatLockAccount?: string;
   #provedAccount?: string[] | null;
@@ -290,6 +301,7 @@ export class WhatsApp {
       if (this.#observedChatLocks.delete(l)) this.#observedChatLocks.add(p);
       this.#store.push({ event: 'merge', from: l, to: p });
       this.#rekeyReactions(l, p);
+      this.#rekeyHiddenScheduled(l, p);
     }
   }
 
@@ -301,6 +313,59 @@ export class WhatsApp {
       next.set(`${chat === from ? to : chat}\0${id}\0${sender === from ? to : sender}`, emoji);
     }
     this.#reactions = next;
+  }
+
+  #rekeyHiddenScheduled(from: string, to: string) {
+    if (!this.#hiddenScheduled.size) return;
+    const next = new Map<string, number>();
+    for (const [key, at] of this.#hiddenScheduled) {
+      const [chat, id] = JSON.parse(key) as [string, string];
+      const moved = JSON.stringify([chat === from ? to : chat, id]);
+      const previous = next.get(moved);
+      if (previous === undefined || at > previous) next.set(moved, at);
+    }
+    this.#hiddenScheduled = next;
+  }
+
+  /** Feed validated pairs from the SQLite auth state into the durable alias table. */
+  #applyStoredAliases(pairs: readonly LidAliasPair[]) {
+    if (!pairs.length || this.#closing) return;
+    this.#commit(() => {
+      for (const { lid, pn } of pairs) this.#learn(lid, pn);
+    });
+  }
+
+  /** Read mappings written by Baileys without a `lid-mapping.update` event (async auth path). */
+  async #loadStoredAliases(keys: LidMappingKeys | undefined) {
+    const pairs = await lidAliasesFromKeys(keys);
+    if (this.#sock || this.#closing) return;
+    this.#applyStoredAliases(pairs);
+  }
+
+  /**
+   * Ask Baileys for a mapping when a LID appears without an alternate JID.
+   * A null answer leaves the stable LID chat untouched; a mapping is merged
+   * through the normal alias path and never invents a phone number.
+   */
+  #resolveLid(sock: WASocket | undefined, jid?: string | null) {
+    if (!sock || !jid || !isLidUser(jid)) return;
+    const lid = jidNormalizedUser(jid);
+    if (this.#store.alias(lid) || this.#lidLookups.has(lid)) return;
+    const lookup = (sock as unknown as {
+      signalRepository?: { lidMapping?: { getPNsForLIDs?: (lids: string[]) => Promise<{ lid: string; pn: string }[] | null> } };
+    }).signalRepository?.lidMapping;
+    if (typeof lookup?.getPNsForLIDs !== 'function') return;
+    this.#lidLookups.add(lid);
+    void lookup.getPNsForLIDs([lid]).then(pairs => {
+      if (this.#sock !== sock || this.#rejectedSocket === sock || this.#closing || !Array.isArray(pairs)) return;
+      const resolved = pairs.filter(pair => pair && typeof pair.lid === 'string' && typeof pair.pn === 'string');
+      if (!resolved.length) return;
+      this.#commit(() => {
+        for (const pair of resolved) this.#learn(pair.lid, pair.pn);
+      });
+    }).catch(e => log('warn', 'resolving LID alias', e)).finally(() => {
+      this.#lidLookups.delete(lid);
+    });
   }
 
   /** Canonical id of the logged-in account, for own messages, echoes and local reaction receipts. */
@@ -353,6 +418,8 @@ export class WhatsApp {
     // Learn aliases carried by either key before resolving chat or sender, so a
     // reaction never lands under a LID that its own event is about to merge.
     for (const [a, b] of reactionPairs(target, senderKey)) this.#learn(a, b);
+    this.#resolveLid(sock, target?.remoteJid);
+    this.#resolveLid(sock, senderKey?.participant ?? senderKey?.remoteJid);
     const chat = this.#chatOf(target as WAMessageKey);
     if (!chat) return;
     const author = senderKey?.fromMe ? this.#ownId(sock) ?? reactionAuthor(senderKey) : reactionAuthor(senderKey);
@@ -364,7 +431,7 @@ export class WhatsApp {
   /** Reactions attached to messages (event-buffer absorption, history sync, group history imports). */
   #embeddedReactions(messages: WAMessage[], sock: WASocket, includeReactionMessages: boolean) {
     for (const m of messages) {
-      if (!m.key) continue;
+      if (!m.key || scheduledPlaceholder(m.message)) continue;
       for (const reaction of m.reactions ?? []) {
         this.#recordReaction(m.key, reaction.key, reaction.text, sock);
       }
@@ -380,8 +447,12 @@ export class WhatsApp {
   #chatOf(key: WAMessageKey): string | undefined {
     const jid = key.remoteJid;
     if (!jid || isJidBroadcast(jid) || isJidNewsletter(jid)) return undefined;
-    if (!isJidGroup(jid)) this.#learn(jid, key.remoteJidAlt);
+    if (!isJidGroup(jid)) {
+      this.#learn(jid, key.remoteJidAlt);
+      this.#resolveLid(this.#sock, jid);
+    }
     this.#learn(key.participant, key.participantAlt);
+    this.#resolveLid(this.#sock, key.participant);
     return this.id(jid);
   }
 
@@ -393,12 +464,46 @@ export class WhatsApp {
     this.#flush();
   }
 
+  #rememberHiddenScheduled(chat: string, id: string) {
+    const key = JSON.stringify([chat, id]);
+    if (this.#hiddenScheduled.size >= 4096) {
+      const now = Date.now();
+      for (const [known, at] of this.#hiddenScheduled) {
+        if (now - at > 32 * 24 * 60 * 60_000 || this.#hiddenScheduled.size >= 4096) {
+          this.#hiddenScheduled.delete(known);
+        }
+      }
+    }
+    this.#hiddenScheduled.delete(key);
+    this.#hiddenScheduled.set(key, Date.now());
+  }
+
+  #consumeHiddenScheduled(chat: string, id: string): boolean {
+    const key = JSON.stringify([chat, id]);
+    const at = this.#hiddenScheduled.get(key);
+    if (at === undefined) return false;
+    this.#hiddenScheduled.delete(key);
+    return Date.now() - at <= 32 * 24 * 60 * 60_000;
+  }
+
   #take(messages: WAMessage[], origin: 'live' | 'offline' | 'history' = 'live'): Message[] {
     const out: Message[] = [];
     const posts: NonNullable<ReturnType<typeof statusStory>>[] = [];
     const calls: NonNullable<ReturnType<typeof callHistoryMessage>>[] = [];
     const own = new Set(this.#sock ? this.#groupOwnIds(this.#sock).map(this.id) : []);
     for (let m of messages) {
+      if (scheduledPlaceholder(m.message)) {
+        const chat = this.#chatOf(m.key);
+        const old = chat && m.key.id ? this.#raw(chat, m.key.id) : undefined;
+        if (chat && m.key.id && (!old || scheduledPlaceholder(old.message))) this.#rememberHiddenScheduled(chat, m.key.id);
+        continue;
+      }
+      const protocol = normalizeMessageContent(m.message)?.protocolMessage;
+      if (protocol?.type === proto.Message.ProtocolMessage.Type.MESSAGE_UNSCHEDULE) {
+        const chat = this.#chatOf(m.key);
+        if (chat && protocol.key?.id) this.#rememberHiddenScheduled(chat, protocol.key.id);
+        continue;
+      }
       if (m.key.remoteJid === STATUS_CHAT) {
         const revoke = normalizeMessageContent(m.message)?.protocolMessage;
         if (revoke?.type === proto.Message.ProtocolMessage.Type.REVOKE && revoke.key?.id) {
@@ -446,6 +551,7 @@ export class WhatsApp {
         if (chat && m.key.id) this.#rememberMotionChild(chat, m, motion);
         continue;
       }
+      if (hdChild(m.message)) continue;
       const attempt = chat && m.key.fromMe && m.key.id && this.#clientAttempt(this.#sock, chat, m.key.id);
       const seen = chat && attempt ? this.#receipts(chat, m) : undefined;
       // A local append can carry the content before delivery. A matching
@@ -486,6 +592,7 @@ export class WhatsApp {
         this.#store.push({ event: 'chats', chats: [{ id: chat, name: business }] });
       }
       if (!chat || !dto) continue;
+      this.#hiddenScheduled.delete(JSON.stringify([chat, dto.id]));
       const now = Math.floor(Date.now() / 1000);
       if (!this.#scheduleMessage(chat, dto.id, dto.ephemeral, now)) continue;
       const expiresAt = this.#store.deadline(chat, dto.id);
@@ -758,6 +865,10 @@ export class WhatsApp {
     const out: Chat[] = [];
     for (const c of chats) {
       if (!c.id || isJidBroadcast(c.id) || isJidNewsletter(c.id)) continue;
+      // Baileys emits the placeholder's chat update so its later reveal has a
+      // chat row; do not create or move the visible chat before that reveal.
+      const attached = (c as { messages?: { message?: proto.IMessage | null }[] }).messages;
+      if (attached?.length && attached.every(item => scheduledPlaceholder(item?.message))) continue;
       if (!isJidGroup(c.id)) {
         const isLid = isLidUser(c.id);
         this.#learn(isLid ? c.id : c.lidJid ?? c.id, c.pnJid ?? (isLid ? undefined : c.id));
@@ -772,10 +883,16 @@ export class WhatsApp {
       if (c.unreadCount === -1) chat.unread = -1;
       else if (full && c.unreadCount != null) chat.unread = Math.max(0, c.unreadCount);
       else if (c.unreadCount === 0) chat.unread = 0;
-      if (c.pinned !== undefined) chat.pinned = !!c.pinned;
-      if (c.muteEndTime !== undefined) chat.mutedUntil = muteSeconds(c.muteEndTime as never);
+      // A history row inherits null for whatever it does not mention. Only an own null turns a setting off.
+      const has = (key: 'pinned' | 'muteEndTime' | 'ephemeralExpiration') => Object.hasOwn(c, key) && c[key] !== undefined;
+      if (has('pinned')) {
+        chat.pinned = !!c.pinned;
+        if (c.pinned) chat.pinnedAt = pinMillis(c.pinned);
+        if (!full) this.#livePins.add(chat.id);
+      }
+      if (has('muteEndTime')) chat.mutedUntil = muteSeconds(c.muteEndTime as never);
       if (c.archived != null) chat.archived = c.archived;
-      if (c.ephemeralExpiration !== undefined && this.#store.setExpiry(chat.id, c.ephemeralExpiration ?? 0)) chat.disappearing = c.ephemeralExpiration ?? 0;
+      if (has('ephemeralExpiration') && this.#store.setExpiry(chat.id, c.ephemeralExpiration ?? 0)) chat.disappearing = c.ephemeralExpiration ?? 0;
       if (full || Object.keys(chat).length > 1) out.push(chat);
     }
     if (out.length) this.#store.push({ event: 'chats', chats: out });
@@ -1016,7 +1133,11 @@ export class WhatsApp {
     if (this.#proxyBlocked) throw new Error('Preview proxy configuration failed.');
     mkdirSync(this.#dir, { recursive: true });
     this.#auth ??= await useSqliteAuthState({ dbPath: join(this.#dir, 'session.db'), driver: 'node:sqlite' });
+    if (this.#sock || this.#closing) return;
     const auth = this.#auth;
+    // Existing mappings must be learned before history/live events from this socket.
+    await this.#loadStoredAliases(auth.state.keys as unknown as LidMappingKeys);
+    if (this.#sock || this.#closing) return;
     const proxy = this.#proxyAgent;
     const sock = makeWASocket({
       auth: { creds: auth.state.creds, keys: makeCacheableSignalKeyStore(auth.state.keys, waLogger) },
@@ -1031,6 +1152,7 @@ export class WhatsApp {
       // Baileys run them too duplicated the blocklist and privacy reads.
       fireInitQueries: false,
       recentMessageCache: undefined,
+      scheduledMessageCache: createScheduledMessageCache(this.#store),
       cachedGroupMetadata: async jid => this.#groups.get(jid),
       getMessage: async key => this.#scopedRaw(key.remoteJid, key.id)?.message ?? undefined,
       ...(proxy ? { agent: proxy, fetchAgent: proxy, options: { agent: proxy } } : {}),
@@ -1048,8 +1170,13 @@ export class WhatsApp {
     this.#clientRuns.clear();
     this.#clientWaiters.clear();
     this.#sock = sock;
+    this.#lidLookups.clear();
+    // Direct attach callers (and tests) may not go through #open's async auth
+    // read, so load persisted pairs synchronously before any socket event.
+    this.#applyStoredAliases(readLidAliasesFromSqlite(this.#dir));
     this.#clearLinkPreviews();
     this.#observedChatLocks.clear();
+    this.#livePins.clear();
     this.#chatLockAccount = undefined;
     this.#statusPrivacy = undefined;
     this.#statusContacts.clear();
@@ -1128,10 +1255,12 @@ export class WhatsApp {
         ...(event.lastStickerSentTs !== undefined ? { lastStickerSentTs: event.lastStickerSentTs } : {}) });
     });
 
-    on('creds.update', () => {
+    on('creds.update', update => {
       const ids = this.#accountIds(sock.authState?.creds?.me);
       if (ids.length && !matchesProof(ids)) return rejectIdentity();
       saveCreds().catch(e => log('error', 'saving session', e));
+      // Counted once the first sync after linking is over.
+      if (update.accountSyncCounter) this.#backfillPins(sock).catch(e => log('warn', 'reading pinned chats', e));
     });
 
     on('connection.update', u => {
@@ -1180,7 +1309,10 @@ export class WhatsApp {
         this.#startup(sock).catch(e => log('warn', 'loading startup settings', e));
         this.#backfill().catch(e => log('warn', 'reading stored messages', e));
         this.#backfillExpiry(sock).catch(e => log('warn', 'recovering message expiry', e));
+        this.#backfillPins(sock).catch(e => log('warn', 'reading pinned chats', e));
         this.#backfillMotion(sock).catch(e => log('warn', 'recovering motion photos', e));
+        this.#backfillHd(sock).catch(e => log('warn', 'removing duplicate HD copies', e));
+        this.#backfillScheduled(sock).catch(e => log('warn', 'removing hidden scheduled placeholders', e));
       } else if (u.connection === 'close') {
         this.#clearLinkPreviews();
         this.#observedChatLocks.clear();
@@ -1400,9 +1532,15 @@ export class WhatsApp {
           if (messages.length) this.#store.push({ event: 'messages', messages, origin: 'offline' });
           this.#publishPolls([{ ...old, ...update, key } as WAMessage]);
         } else if (update.message === null) {
-          this.#markDeleted(chat, key.id);
-          const revoked = update.messageStubType === proto.WebMessageInfo.StubType.REVOKE;
-          this.#store.push({ event: 'delete', chat, id: key.id, ...(revoked ? { reason: 'revoke' as const } : {}) });
+          if (this.#consumeHiddenScheduled(chat, key.id)) {
+            // The placeholder was never shown; drop any legacy cached copy quietly.
+            const raw = this.#raw(chat, key.id);
+            if (raw && scheduledPlaceholder(raw.message)) this.#store.dropMessage(chat, key.id);
+          } else {
+            this.#markDeleted(chat, key.id);
+            const revoked = update.messageStubType === proto.WebMessageInfo.StubType.REVOKE;
+            this.#store.push({ event: 'delete', chat, id: key.id, ...(revoked ? { reason: 'revoke' as const } : {}) });
+          }
         } else if (update.keepInChat) {
           const old = this.#raw(chat, key.id);
           if (old) {
@@ -1759,6 +1897,33 @@ export class WhatsApp {
     if (got) this.#store.setDone('names');
   }
 
+  /**
+   * Once per account: applies the pins already set in WhatsApp. During the first
+   * sync Baileys holds them until history brings the chat under the same id, so
+   * they are lost when history was delivered first, or used the chat's other id.
+   */
+  async #backfillPins(sock: WASocket) {
+    const task = 'chat-pins-v1';
+    // Before the first sync ends the keys that decrypt the pins may not be here.
+    if (this.#readingPins === sock || this.#store.isDone(task) || !sock.authState?.creds?.accountSyncCounter) return;
+    this.#readingPins = sock;
+    try {
+      const pinned = await readPinnedChats(sock, this.#mediaDownloadOptions() as RequestInit);
+      const numbers = await sock.signalRepository.lidMapping.getPNsForLIDs([...pinned.keys()].filter(id => isLidUser(id)));
+      if (this.#sock !== sock || this.#rejectedSocket === sock || this.#closing) return;
+      this.#commit(() => {
+        for (const { lid, pn } of numbers ?? []) this.#learn(lid, pn);
+        // A LID that matches no number and no messages would only add a nameless second chat.
+        const chats = [...pinned].map(([jid, at]) => ({ id: this.id(jid), pinned: at }))
+          .filter(({ id }) => !this.#livePins.has(id) && (!isLidUser(id) || this.#store.lastRaw(id).length));
+        this.#chats(chats, false);
+        this.#store.setDone(task);
+      });
+    } finally {
+      if (this.#readingPins === sock) this.#readingPins = undefined;
+    }
+  }
+
   /** Recover older deadlines directly from the original per-message envelopes. */
   async #backfillExpiry(sock: WASocket) {
     const task = 'message-expiry-v1';
@@ -1817,6 +1982,58 @@ export class WhatsApp {
     }
   }
 
+  /** Remove stored scheduled-message placeholders that earlier versions showed as unsupported. */
+  async #backfillScheduled(sock: WASocket) {
+    const task = 'scheduled-messages-v1';
+    if (this.#store.isDone(task)) return;
+    for (let cursor = { chat: '', id: '' }; this.#sock === sock && !this.#closing;) {
+      const page = this.#store.rawAfter(cursor.chat, cursor.id, 100);
+      if (!page.length) {
+        this.#store.setDone(task);
+        return;
+      }
+      this.#commit(() => {
+        for (const { chat, id, body: bytes } of page) {
+          if (!(isPnUser(chat) || isLidUser(chat) || isJidGroup(chat))) continue;
+          const m = proto.WebMessageInfo.decode(bytes) as WAMessage;
+          if (m.key.id !== id || !m.key.remoteJid || this.id(m.key.remoteJid) !== this.id(chat)) continue;
+          if (!scheduledPlaceholder(m.message)) continue;
+          const canonical = this.id(chat);
+          this.#store.dropMessage(chat, id);
+          this.#store.push({ event: 'delete', chat: canonical, id, reason: 'placeholder' });
+        }
+      });
+      cursor = page.at(-1)!;
+      await new Promise(resolve => setImmediate(resolve));
+    }
+  }
+
+  /** Remove HD-copy children that earlier versions exposed as separate messages. */
+  async #backfillHd(sock: WASocket) {
+    const task = 'hd-photos-v1';
+    if (this.#store.isDone(task)) return;
+    for (let cursor = { chat: '', id: '' }; this.#sock === sock && !this.#closing;) {
+      const page = this.#store.rawAfter(cursor.chat, cursor.id, 100);
+      if (!page.length) {
+        this.#store.setDone(task);
+        return;
+      }
+      this.#commit(() => {
+        for (const { chat, id, body: bytes } of page) {
+          if (!(isPnUser(chat) || isLidUser(chat) || isJidGroup(chat))) continue;
+          const m = proto.WebMessageInfo.decode(bytes) as WAMessage;
+          if (m.key.id !== id || !m.key.remoteJid || this.id(m.key.remoteJid) !== this.id(chat)) continue;
+          if (!hdChild(m.message)) continue;
+          const canonical = this.id(chat);
+          this.#store.dropMessage(chat, id);
+          this.#store.push({ event: 'delete', chat: canonical, id });
+        }
+      });
+      cursor = page.at(-1)!;
+      await new Promise(resolve => setImmediate(resolve));
+    }
+  }
+
   /** Once per account: what older versions left out of messages they stored. */
   async #backfill() {
     if (this.#store.isDone('context6')) return;
@@ -1836,6 +2053,7 @@ export class WhatsApp {
         if (chat === STATUS_CHAT) continue;
         const stored = proto.WebMessageInfo.decode(bytes);
         const content = stored.message;
+        if (hdChild(content)) continue;
         receipts.push(...this.#receipts(chat, stored));
         const b = body(content);
         if (!b) continue;
@@ -1899,6 +2117,7 @@ export class WhatsApp {
     this.#provedStore = undefined;
     this.#groups.clear();
     this.#reactions.clear();
+    this.#hiddenScheduled.clear();
     this.#business.clear();
     this.#invalidating.clear();
     this.#timer = 0;

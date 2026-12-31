@@ -126,6 +126,8 @@ export interface Chat {
   ts?: number;
   unread?: number;
   pinned?: boolean;
+  /** Milliseconds, so chats pinned within one second keep their order. */
+  pinnedAt?: number;
   mutedUntil?: number;
   archived?: boolean;
   /** Seconds until messages vanish, 0 for never. */
@@ -230,7 +232,8 @@ export type DurableEvent =
   /** When someone got, read or played one of our messages, in Unix seconds. Absent means not known to have. */
   | { event: 'receipts'; updates: Receipt[] }
   | { event: 'edit'; chat: string; id: string; text: string; mentions?: Mention[] }
-  | { event: 'delete'; chat: string; id: string; reason?: 'revoke' }
+  /** `placeholder` removes a hidden scheduled placeholder without blocking its later reveal. */
+  | { event: 'delete'; chat: string; id: string; reason?: 'revoke' | 'placeholder' }
   | { event: 'reaction'; chat: string; id: string; sender: string; emoji: string }
   | ({ event: 'pollResults'; chat: string; id: string } & PollResults)
   | { event: 'chatGone'; chat: string }

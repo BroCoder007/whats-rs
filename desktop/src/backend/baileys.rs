@@ -2349,6 +2349,21 @@ fn persist(archive: &Archive, value: &Value) -> crate::archive::Result<Vec<Event
         }
         return Ok(events);
     }
+    if value["event"] == "delete" && value["reason"] == "placeholder"
+        && let (Some(chat), Some(id)) = (value["chat"].as_str(), value["id"].as_str())
+    {
+        let mut events = Vec::new();
+        if archive.remove_hidden_message(chat, id)? {
+            events.push(Event::MessageDeleted {
+                chat: chat.into(),
+                id: id.into(),
+            });
+            if let Some(chat) = archive.chat(chat)? {
+                events.push(Event::ChatUpdated(Box::new(chat)));
+            }
+        }
+        return Ok(events);
+    }
     if value["event"] == "contacts" {
         return contacts::persist(archive, value);
     }
@@ -2813,6 +2828,110 @@ mod tests {
     }
 
     #[test]
+    fn a_revealed_scheduled_message_survives_placeholder_backfill_and_notifies_once() {
+        let archive = Archive::in_memory().unwrap();
+        let placeholder = json!({
+            "event": "messages", "origin": "live", "messages": [{
+                "chat": CHAT, "id": "scheduled", "fromMe": false, "sender": CHAT,
+                "kind": "unsupported", "text": "", "status": 3, "ts": 100
+            }],
+        });
+        let initial = persist(&archive, &placeholder).unwrap();
+        assert!(initial.iter().any(
+            |event| matches!(event, Event::Incoming { notify: true, .. })
+        ));
+        assert_eq!(archive.chat(CHAT).unwrap().unwrap().unread, 1);
+        assert_eq!(
+            archive.chat(CHAT).unwrap().unwrap().last.unwrap().summary,
+            "Message on your phone"
+        );
+
+        let removed = persist(
+            &archive,
+            &json!({"event": "delete", "reason": "placeholder", "chat": CHAT, "id": "scheduled"}),
+        )
+        .unwrap();
+        assert!(removed.iter().any(|event| matches!(
+            event,
+            Event::MessageDeleted { chat, id } if chat == CHAT && id == "scheduled"
+        )));
+        assert!(removed.iter().any(|event| matches!(event, Event::ChatUpdated(_))));
+        assert!(archive.message(CHAT, "scheduled").unwrap().is_none());
+        assert!(!archive.message_removed(CHAT, "scheduled").unwrap());
+        assert_eq!(archive.chat(CHAT).unwrap().unwrap().unread, 0);
+        assert!(archive.chat(CHAT).unwrap().unwrap().last.is_none());
+
+        let reveal = json!({
+            "event": "messages", "origin": "live", "messages": [{
+                "chat": CHAT, "id": "scheduled", "fromMe": false, "sender": CHAT,
+                "senderName": "Sender", "kind": "text", "text": "Scheduled reveal",
+                "status": 3, "ts": 200
+            }],
+        });
+        let events = persist(&archive, &reveal).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::Incoming { notify: true, .. }))
+                .count(),
+            1
+        );
+        let message = archive.message(CHAT, "scheduled").unwrap().unwrap();
+        assert_eq!(message.timestamp, 200);
+        assert_eq!(message.content.summary(), "Scheduled reveal");
+        let chat = archive.chat(CHAT).unwrap().unwrap();
+        assert_eq!(chat.unread, 1);
+        assert_eq!(chat.last.unwrap().summary, "Scheduled reveal");
+
+        // A stale placeholder removal cannot remove the revealed message.
+        let stale = persist(
+            &archive,
+            &json!({"event": "delete", "reason": "placeholder", "chat": CHAT, "id": "scheduled"}),
+        )
+        .unwrap();
+        assert!(stale.is_empty());
+        assert!(archive.message(CHAT, "scheduled").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_reveal_replaces_an_existing_legacy_placeholder_at_its_scheduled_time() {
+        let archive = Archive::in_memory().unwrap();
+        persist(
+            &archive,
+            &json!({
+                "event": "messages", "origin": "live", "messages": [{
+                    "chat": CHAT, "id": "scheduled", "fromMe": false, "sender": CHAT,
+                    "kind": "unsupported", "text": "", "status": 3, "ts": 100
+                }],
+            }),
+        )
+        .unwrap();
+        let events = persist(
+            &archive,
+            &json!({
+                "event": "messages", "origin": "live", "messages": [{
+                    "chat": CHAT, "id": "scheduled", "fromMe": false, "sender": CHAT,
+                    "senderName": "Sender", "kind": "text", "text": "Revealed in place",
+                    "status": 3, "ts": 250
+                }],
+            }),
+        )
+        .unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::Incoming { .. })),
+            "the earlier placeholder already stood for this message"
+        );
+        let message = archive.message(CHAT, "scheduled").unwrap().unwrap();
+        assert_eq!(message.timestamp, 250);
+        assert_eq!(message.content.summary(), "Revealed in place");
+        let chat = archive.chat(CHAT).unwrap().unwrap();
+        assert_eq!(chat.unread, 1);
+        assert_eq!(chat.last.unwrap().summary, "Revealed in place");
+    }
+
+    #[test]
     fn sparse_chat_patches_preserve_the_saved_name_and_flags() {
         let archive = Archive::in_memory().unwrap();
         persist(&archive, &json!({
@@ -2828,6 +2947,38 @@ mod tests {
         let chat = archive.chat(CHAT).unwrap().unwrap();
         assert_eq!(chat.name, "Fixture");
         assert!(chat.archived && chat.pinned && chat.marked_unread);
+    }
+
+    #[test]
+    fn pins_keep_the_phone_order_however_they_arrive() {
+        let archive = Archive::in_memory().unwrap();
+        let (newer, older) = ("1@s.whatsapp.net", "2@g.us");
+        let patch = |chat: Value| {
+            persist(&archive, &json!({ "event": "chats", "chats": [chat] })).unwrap();
+        };
+        let pinned = || {
+            [newer, older].map(|id| {
+                let chat = archive.chat(id).unwrap().unwrap();
+                (chat.pinned, chat.pinned_at)
+            })
+        };
+        // An account linked earlier has these saved with the time they arrived.
+        patch(json!({ "id": newer, "pinned": true }));
+        patch(json!({ "id": older, "pinned": true }));
+        patch(json!({ "id": newer, "pinned": true, "pinnedAt": 2_000 }));
+        patch(json!({ "id": older, "pinned": true, "pinnedAt": 1_000 }));
+        patch(json!({ "id": older, "ts": 50, "unread": 0 }));
+        assert_eq!(pinned(), [(true, 2_000), (true, 1_000)]);
+
+        // Pinning again moves it to the top, even from a phone whose clock is behind.
+        patch(json!({ "id": older, "pinned": false }));
+        assert_eq!(pinned()[1], (false, 0));
+        patch(json!({ "id": older, "pinned": true, "pinnedAt": 3_000 }));
+        assert_eq!(pinned(), [(true, 2_000), (true, 3_000)]);
+
+        // So does pinning it here.
+        archive.set_pinned(newer, true).unwrap();
+        assert!(pinned()[0].1 > 3_000);
     }
 
     #[test]
@@ -3514,6 +3665,117 @@ mod tests {
         assert_eq!(row.delivered_at, Some(11));
         assert_eq!(row.read_at, Some(12));
         assert!(archive.receipts(CHAT, "sent").unwrap().is_empty());
+    }
+
+    #[test]
+    fn direct_status_frames_before_receipts_frame_keep_receipt_times() {
+        let archive = Archive::in_memory().unwrap();
+        persist(
+            &archive,
+            &json!({
+                "event": "messages", "origin": "live",
+                "messages": [{ "chat": CHAT, "id": "sent", "fromMe": true,
+                               "kind": "text", "text": "Fixture", "status": 2, "ts": 10 }],
+            }),
+        )
+        .unwrap();
+        // The bridge sends status-only frames before the timestamped receipt.
+        persist(
+            &archive,
+            &json!({"event": "status", "updates": [{"chat": CHAT, "id": "sent", "status": 3}]}),
+        )
+        .unwrap();
+        persist(
+            &archive,
+            &json!({"event": "status", "updates": [{"chat": CHAT, "id": "sent", "status": 4}]}),
+        )
+        .unwrap();
+        let row = archive.message(CHAT, "sent").unwrap().unwrap();
+        assert_eq!(row.status, Delivery::Read);
+        assert_eq!(row.delivered_at, None, "a status frame has no receipt time");
+        assert_eq!(row.read_at, None);
+        let events = persist(
+            &archive,
+            &json!({
+                "event": "receipts",
+                "updates": [{ "chat": CHAT, "id": "sent", "person": CHAT,
+                              "delivered": 11, "read": 12 }],
+            }),
+        )
+        .unwrap();
+        let row = archive.message(CHAT, "sent").unwrap().unwrap();
+        assert_eq!(row.status, Delivery::Read);
+        assert_eq!(row.delivered_at, Some(11));
+        assert_eq!(row.read_at, Some(12));
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Event::MessageUpdated(message), Event::ChatUpdated(_)]
+                    if message.delivered_at == Some(11) && message.read_at == Some(12)
+            ),
+            "the timestamps must reach an open Message info: {events:?}"
+        );
+        let again = persist(
+            &archive,
+            &json!({
+                "event": "receipts",
+                "updates": [{ "chat": CHAT, "id": "sent", "person": CHAT,
+                              "delivered": 11, "read": 12 }],
+            }),
+        )
+        .unwrap();
+        assert!(again.is_empty());
+    }
+
+    #[test]
+    fn direct_receipts_frame_before_status_frames_keeps_receipt_times() {
+        let archive = Archive::in_memory().unwrap();
+        persist(
+            &archive,
+            &json!({
+                "event": "messages", "origin": "live",
+                "messages": [{ "chat": CHAT, "id": "sent", "fromMe": true,
+                               "kind": "text", "text": "Fixture", "status": 2, "ts": 10 }],
+            }),
+        )
+        .unwrap();
+        let events = persist(
+            &archive,
+            &json!({
+                "event": "receipts",
+                "updates": [{ "chat": CHAT, "id": "sent", "person": CHAT,
+                              "delivered": 11, "read": 12 }],
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [Event::MessageUpdated(message), Event::ChatUpdated(_)]
+                if message.status == Delivery::Read
+                    && message.delivered_at == Some(11)
+                    && message.read_at == Some(12)
+        ));
+        // Later status-only frames cannot regress the ticks or lose the times.
+        assert!(
+            persist(
+                &archive,
+                &json!({"event": "status", "updates": [{"chat": CHAT, "id": "sent", "status": 3}]}),
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            persist(
+                &archive,
+                &json!({"event": "status", "updates": [{"chat": CHAT, "id": "sent", "status": 4}]}),
+            )
+            .unwrap()
+            .is_empty()
+        );
+        let row = archive.message(CHAT, "sent").unwrap().unwrap();
+        assert_eq!(row.status, Delivery::Read);
+        assert_eq!(row.delivered_at, Some(11));
+        assert_eq!(row.read_at, Some(12));
     }
 
     #[test]

@@ -746,6 +746,45 @@ mod tests {
     }
 
     #[test]
+    fn a_revealed_scheduled_message_replaces_a_placeholder_at_its_original_time() {
+        let mut mapping = Mapping::default();
+        let placeholder = mapping.events(&json!({
+            "event": "messages", "origin": "live", "messages": [{
+                "id": "scheduled", "chat": GROUP, "fromMe": false, "ts": 1000,
+                "kind": "unsupported", "text": "", "status": 3
+            }]
+        }));
+        assert!(placeholder.iter().any(|event| matches!(event, Event::Incoming { .. })));
+
+        let result = mapping.events(&json!({
+            "event": "messages", "origin": "live", "messages": [{
+                "id": "scheduled", "chat": GROUP, "fromMe": false, "sender": PERSON,
+                "senderName": "Sender", "ts": 2000, "kind": "text",
+                "text": "Revealed scheduled text", "status": 3
+            }]
+        }));
+        assert!(result.iter().any(|event| matches!(
+            event,
+            Event::Messages { messages, .. }
+                if messages.len() == 1
+                    && messages[0].id == "scheduled"
+                    && messages[0].timestamp == 2000
+                    && matches!(&messages[0].content, Content::Text { text, .. }
+                        if text == "Revealed scheduled text")
+        )));
+        assert!(
+            !result.iter().any(|event| matches!(event, Event::Incoming { .. })),
+            "replacing the placeholder must not notify twice"
+        );
+        assert_eq!(mapping.chats[GROUP].unread, 1);
+        assert_eq!(mapping.chats[GROUP].last_activity, 2000);
+        assert_eq!(
+            mapping.chats[GROUP].last.as_ref().unwrap().summary,
+            "Revealed scheduled text"
+        );
+    }
+
+    #[test]
     fn an_expired_frame_only_removes_and_cannot_notify_or_update_the_preview() {
         let mut mapping = Mapping::default();
         let row = |ephemeral| json!({

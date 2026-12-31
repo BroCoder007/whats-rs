@@ -1295,6 +1295,16 @@ impl Archive {
         Ok(())
     }
 
+    /// When a pinned chat was pinned in WhatsApp, which orders the pins. The
+    /// version above stays the arrival time, as phone clocks may disagree.
+    pub fn set_pin_time(&self, id: &str, pinned_at: i64) -> Result<()> {
+        self.connection.execute(
+            "UPDATE chats SET pinned_at = ?2 WHERE id = ?1 AND pinned",
+            params![id, pinned_at],
+        )?;
+        Ok(())
+    }
+
     pub fn set_muted(&self, id: &str, until: Option<i64>) -> Result<()> {
         self.set_muted_at(id, until, jiff::Timestamp::now().as_millisecond())
     }
@@ -2240,6 +2250,21 @@ impl Archive {
             "INSERT INTO messages (chat, id, sender, sender_name, from_me, timestamp, content, status, quoted, reactions, edited, raw, thumbnail, mentions, forwarded, delivered_at, read_at, history_order)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?19)
              ON CONFLICT(chat, id) DO UPDATE SET
+                timestamp = CASE
+                    WHEN json_valid(messages.content) AND (
+                        json_extract(messages.content, '$.kind') = 'unsupported'
+                        OR (json_extract(messages.content, '$.kind') = 'phoneonly'
+                            AND COALESCE(json_extract(messages.content, '$.view_once'), 0) = 0)
+                    ) AND NOT (
+                        json_valid(excluded.content) AND (
+                            json_extract(excluded.content, '$.kind') = 'unsupported'
+                            OR (json_extract(excluded.content, '$.kind') = 'phoneonly'
+                                AND COALESCE(json_extract(excluded.content, '$.view_once'), 0) = 0)
+                        )
+                    )
+                    THEN excluded.timestamp
+                    ELSE messages.timestamp
+                END,
                 history_order = COALESCE(excluded.history_order, messages.history_order),
                 sender_name = COALESCE(excluded.sender_name, sender_name),
                 content = excluded.content,
@@ -2254,8 +2279,36 @@ impl Archive {
                     ELSE excluded.reactions
                 END,
                 edited = excluded.edited,
-                raw = COALESCE(excluded.raw, raw),
-                thumbnail = COALESCE(excluded.thumbnail, thumbnail),
+                raw = CASE
+                    WHEN json_valid(messages.content) AND (
+                        json_extract(messages.content, '$.kind') = 'unsupported'
+                        OR (json_extract(messages.content, '$.kind') = 'phoneonly'
+                            AND COALESCE(json_extract(messages.content, '$.view_once'), 0) = 0)
+                    ) AND NOT (
+                        json_valid(excluded.content) AND (
+                            json_extract(excluded.content, '$.kind') = 'unsupported'
+                            OR (json_extract(excluded.content, '$.kind') = 'phoneonly'
+                                AND COALESCE(json_extract(excluded.content, '$.view_once'), 0) = 0)
+                        )
+                    )
+                    THEN excluded.raw
+                    ELSE COALESCE(excluded.raw, raw)
+                END,
+                thumbnail = CASE
+                    WHEN json_valid(messages.content) AND (
+                        json_extract(messages.content, '$.kind') = 'unsupported'
+                        OR (json_extract(messages.content, '$.kind') = 'phoneonly'
+                            AND COALESCE(json_extract(messages.content, '$.view_once'), 0) = 0)
+                    ) AND NOT (
+                        json_valid(excluded.content) AND (
+                            json_extract(excluded.content, '$.kind') = 'unsupported'
+                            OR (json_extract(excluded.content, '$.kind') = 'phoneonly'
+                                AND COALESCE(json_extract(excluded.content, '$.view_once'), 0) = 0)
+                        )
+                    )
+                    THEN excluded.thumbnail
+                    ELSE COALESCE(excluded.thumbnail, thumbnail)
+                END,
                 mentions = excluded.mentions,
                 forwarded = excluded.forwarded,
                 delivered_at = COALESCE(delivered_at, excluded.delivered_at),
@@ -2755,6 +2808,73 @@ impl Archive {
         }
         transaction.commit()?;
         Ok(deleted > 0)
+    }
+
+    /// Removes a hidden placeholder without a replay barrier so its later real
+    /// message can still be stored at its own time. Unread placeholders are
+    /// removed from the unread count and the chat activity is recomputed.
+    pub fn remove_hidden_message(&self, chat: &str, id: &str) -> Result<bool> {
+        let row = self
+            .connection
+            .query_row(
+                "SELECT content, from_me FROM messages WHERE chat = ?1 AND id = ?2",
+                params![chat, id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?;
+        let Some((content, from_me)) = row else {
+            return Ok(false);
+        };
+        let content: Content = serde_json::from_str(&content)
+            .unwrap_or(Content::Unsupported { what: "unreadable".into() });
+        if !replaceable(&content) {
+            return Ok(false);
+        }
+        let unread_counted = if from_me == 0 {
+            let unread: u32 = self
+                .connection
+                .query_row(
+                    "SELECT unread FROM chats WHERE id = ?1",
+                    params![chat],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            unread > 0
+                && self
+                    .unread_incoming(chat, unread)?
+                    .iter()
+                    .any(|(message, _)| message == id)
+        } else {
+            false
+        };
+        let transaction = Batch::begin(&self.connection)?;
+        transaction.execute(
+            "DELETE FROM messages WHERE chat = ?1 AND id = ?2",
+            params![chat, id],
+        )?;
+        transaction.execute(
+            "DELETE FROM stars WHERE chat = ?1 AND id = ?2",
+            params![chat, id],
+        )?;
+        transaction.execute(
+            "DELETE FROM message_pins WHERE chat = ?1 AND id = ?2",
+            params![chat, id],
+        )?;
+        if unread_counted {
+            transaction.execute(
+                "UPDATE chats SET unread = MAX(unread - 1, 0) WHERE id = ?1 AND unread > 0",
+                params![chat],
+            )?;
+        }
+        transaction.execute(
+            "UPDATE chats SET last_activity = COALESCE(
+                (SELECT MAX(timestamp) FROM messages WHERE chat = ?1), 0)
+             WHERE id = ?1",
+            params![chat],
+        )?;
+        transaction.commit()?;
+        Ok(true)
     }
 
     /// Records intent before sending so interruption cannot lose the deletion.
@@ -3529,9 +3649,10 @@ impl Archive {
                 "UPDATE messages SET status = MAX(status, ?3),
                     {column} = CASE WHEN {column} > 0 THEN MIN({column}, ?4) ELSE ?4 END
                  WHERE chat = ?1 AND id = ?2
+                   AND status <> ?5
                    AND (status < ?3 OR COALESCE({column}, 0) <= 0 OR {column} > ?4)"
             ),
-            params![chat, id, status_rank(status), at],
+            params![chat, id, status_rank(status), at, status_rank(Delivery::Failed)],
         )?;
         Ok(changed > 0)
     }
@@ -5796,6 +5917,7 @@ pub(crate) mod tests {
             archive.ensure_chat(id, "Fixture").unwrap();
             archive.set_muted_at(id, Some(0), 200).unwrap();
             archive.set_pinned_at(id, true, 200).unwrap();
+            archive.set_pin_time(id, 150).unwrap();
         }
         let archive = Archive::open_with_key(&path, &key).unwrap();
         archive.set_muted_at(id, None, 100).unwrap();
@@ -5807,7 +5929,7 @@ pub(crate) mod tests {
         assert_eq!(chat.name, "History name");
         assert_eq!(chat.muted_until, Some(0));
         assert!(chat.pinned);
-        assert_eq!(chat.pinned_at, 200);
+        assert_eq!(chat.pinned_at, 150);
         archive.set_muted_at(id, None, 300).unwrap();
         archive.set_pinned_at(id, false, 300).unwrap();
         let chat = archive.chat(id).unwrap().unwrap();
@@ -6947,20 +7069,21 @@ pub(crate) mod tests {
                 .set_status(chat, "m1", Delivery::Read, 500)
                 .expect("status")
         );
+        // A receipt can still date the delivery stage after the ticks moved on.
         assert!(
             archive
-                .set_status(chat, "m1", Delivery::Delivered, 400)
-                .expect("late delivery time")
-        );
-        assert!(
-            !archive
                 .set_status(chat, "m1", Delivery::Delivered, 600)
                 .expect("status")
         );
         let stored = archive.message(chat, "m1").expect("read").expect("exists");
         assert_eq!(stored.status, Delivery::Read);
         assert_eq!(stored.read_at, Some(500));
-        assert_eq!(stored.delivered_at, Some(400));
+        assert_eq!(stored.delivered_at, Some(600));
+        assert!(
+            !archive
+                .set_status(chat, "m1", Delivery::Delivered, 600)
+                .expect("status")
+        );
         // History replay must not lower an existing Read state.
         archive
             .insert_message(&message(chat, "m1", 100, true), None)
@@ -6978,6 +7101,117 @@ pub(crate) mod tests {
                 .set_status(chat, "m1", Delivery::Failed, 700)
                 .expect("status")
         );
+    }
+
+    #[test]
+    fn status_timestamps_fill_without_regressing_and_keep_the_earliest() {
+        let archive = Archive::in_memory().expect("opens");
+        let chat = "1@s.whatsapp.net";
+        archive.ensure_chat(chat, "A").expect("chat");
+        archive
+            .insert_message(&message(chat, "m1", 100, true), None)
+            .expect("insert");
+        // Ticks can be advanced by a status-only frame with no time to store.
+        assert!(
+            archive
+                .set_status(chat, "m1", Delivery::Delivered, 500)
+                .expect("status")
+        );
+        assert!(
+            archive
+                .set_status(chat, "m1", Delivery::Read, 500)
+                .expect("status")
+        );
+        let stored = archive.message(chat, "m1").expect("read").expect("exists");
+        assert_eq!(stored.status, Delivery::Read);
+        assert_eq!(stored.delivered_at, Some(500));
+        assert_eq!(stored.read_at, Some(500));
+        // Idempotent: the same times change nothing.
+        assert!(
+            !archive
+                .set_status(chat, "m1", Delivery::Delivered, 500)
+                .expect("status")
+        );
+        assert!(
+            !archive
+                .set_status(chat, "m1", Delivery::Read, 500)
+                .expect("status")
+        );
+        // An earlier receipt time wins for its stage without lowering the status.
+        assert!(
+            archive
+                .set_status(chat, "m1", Delivery::Delivered, 400)
+                .expect("status")
+        );
+        assert!(
+            archive
+                .set_status(chat, "m1", Delivery::Read, 450)
+                .expect("status")
+        );
+        let stored = archive.message(chat, "m1").expect("read").expect("exists");
+        assert_eq!(stored.status, Delivery::Read);
+        assert_eq!(stored.delivered_at, Some(400));
+        assert_eq!(stored.read_at, Some(450));
+        // Later duplicates cannot move an earlier time forward.
+        assert!(
+            !archive
+                .set_status(chat, "m1", Delivery::Delivered, 800)
+                .expect("status")
+        );
+        assert!(
+            !archive
+                .set_status(chat, "m1", Delivery::Read, 800)
+                .expect("status")
+        );
+        let stored = archive.message(chat, "m1").expect("read").expect("exists");
+        assert_eq!(stored.delivered_at, Some(400));
+        assert_eq!(stored.read_at, Some(450));
+    }
+
+    #[test]
+    fn status_timestamp_backfill_starts_from_a_status_only_row() {
+        let archive = Archive::in_memory().expect("opens");
+        let chat = "1@s.whatsapp.net";
+        archive.ensure_chat(chat, "A").expect("chat");
+        let mut row = message(chat, "m1", 100, true);
+        row.status = Delivery::Read;
+        archive.insert_message(&row, None).expect("insert");
+        // A status-only frame leaves the receipts' times unknown.
+        let stored = archive.message(chat, "m1").expect("read").expect("exists");
+        assert_eq!(stored.status, Delivery::Read);
+        assert_eq!(stored.delivered_at, None);
+        assert_eq!(stored.read_at, None);
+        // The later timestamped receipt fills both without changing the status.
+        assert!(
+            archive
+                .set_status(chat, "m1", Delivery::Delivered, 110)
+                .expect("status")
+        );
+        assert!(
+            archive
+                .set_status(chat, "m1", Delivery::Read, 120)
+                .expect("status")
+        );
+        let stored = archive.message(chat, "m1").expect("read").expect("exists");
+        assert_eq!(stored.status, Delivery::Read);
+        assert_eq!(stored.delivered_at, Some(110));
+        assert_eq!(stored.read_at, Some(120));
+        // Failure stays terminal and does not acquire delivery times.
+        let mut failed = message(chat, "failed", 100, true);
+        failed.status = Delivery::Failed;
+        archive.insert_message(&failed, None).expect("insert");
+        assert!(
+            !archive
+                .set_status(chat, "failed", Delivery::Read, 140)
+                .expect("status")
+        );
+        let stored = archive
+            .message(chat, "failed")
+            .expect("read")
+            .expect("exists");
+        assert_eq!(stored.status, Delivery::Failed);
+        assert_eq!(stored.delivered_at, None);
+        assert_eq!(stored.read_at, None);
     }
 
     #[test]
@@ -7265,6 +7499,96 @@ pub(crate) mod tests {
         assert_eq!(
             range.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
             ["a0", "a1"]
+        );
+    }
+
+    #[test]
+    fn removing_a_hidden_placeholder_leaves_no_barrier_and_lets_the_reveal_in() {
+        let archive = Archive::in_memory().unwrap();
+        let chat = "1@s.whatsapp.net";
+        archive.ensure_chat(chat, "Fixture").unwrap();
+        let mut placeholder = message(chat, "scheduled", 100, false);
+        placeholder.content = Content::PhoneOnly {
+            view_once: false,
+            live_location: false,
+            once: None,
+        };
+        archive.insert_message(&placeholder, None).unwrap();
+        archive.bump_unread(chat).unwrap();
+        assert_eq!(archive.chat(chat).unwrap().unwrap().unread, 1);
+        assert_eq!(
+            archive.chat(chat).unwrap().unwrap().last.unwrap().summary,
+            "Message on your phone"
+        );
+
+        assert!(archive.remove_hidden_message(chat, "scheduled").unwrap());
+        assert!(archive.message(chat, "scheduled").unwrap().is_none());
+        assert!(!archive.message_removed(chat, "scheduled").unwrap());
+        let empty = archive.chat(chat).unwrap().unwrap();
+        assert_eq!(empty.unread, 0);
+        assert!(empty.last.is_none());
+        assert_eq!(empty.last_activity, 0);
+
+        let mut reveal = message(chat, "scheduled", 200, false);
+        reveal.content = Content::text("Revealed");
+        archive.insert_message(&reveal, None).unwrap();
+        let row = archive.message(chat, "scheduled").unwrap().unwrap();
+        assert_eq!(row.timestamp, 200);
+        assert_eq!(row.content.summary(), "Revealed");
+        assert_eq!(
+            archive.chat(chat).unwrap().unwrap().last.unwrap().summary,
+            "Revealed"
+        );
+
+        // An ordinary delete still records a barrier that blocks replay.
+        archive.delete_message(chat, "scheduled").unwrap();
+        assert!(archive.message_removed(chat, "scheduled").unwrap());
+        archive.insert_message(&reveal, None).unwrap();
+        assert!(archive.message(chat, "scheduled").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_real_message_is_never_removed_as_a_hidden_placeholder() {
+        let archive = Archive::in_memory().unwrap();
+        let chat = "1@s.whatsapp.net";
+        archive.ensure_chat(chat, "Fixture").unwrap();
+        archive
+            .insert_message(&message(chat, "real", 100, false), None)
+            .unwrap();
+        assert!(!archive.remove_hidden_message(chat, "real").unwrap());
+        assert!(archive.message(chat, "real").unwrap().is_some());
+    }
+
+    #[test]
+    fn replacing_a_legacy_placeholder_updates_its_time_and_content() {
+        let archive = Archive::in_memory().unwrap();
+        let chat = "1@s.whatsapp.net";
+        archive.ensure_chat(chat, "Fixture").unwrap();
+        let mut placeholder = message(chat, "scheduled", 100, false);
+        placeholder.content = Content::PhoneOnly {
+            view_once: false,
+            live_location: false,
+            once: None,
+        };
+        archive.insert_message(&placeholder, None).unwrap();
+        let mut reveal = message(chat, "scheduled", 250, false);
+        reveal.content = Content::text("Revealed in place");
+        archive.insert_message(&reveal, None).unwrap();
+        let row = archive.message(chat, "scheduled").unwrap().unwrap();
+        assert_eq!(row.timestamp, 250);
+        assert_eq!(row.content.summary(), "Revealed in place");
+        assert_eq!(
+            archive.chat(chat).unwrap().unwrap().last.unwrap().summary,
+            "Revealed in place"
+        );
+        // A later update of a real message keeps its time.
+        let mut update = row.clone();
+        update.timestamp = 300;
+        update.content = Content::text("Updated live location time stays");
+        archive.insert_message(&update, None).unwrap();
+        assert_eq!(
+            archive.message(chat, "scheduled").unwrap().unwrap().timestamp,
+            250
         );
     }
 
