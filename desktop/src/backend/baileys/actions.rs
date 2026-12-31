@@ -608,6 +608,31 @@ mod tests {
     }
 
     #[test]
+    fn album_headers_are_hidden_and_same_second_members_keep_wire_order() {
+        let archive = fixture();
+        let rows: Vec<_> = [("header", "album"), ("z", "image"), ("a", "video"), ("m", "image")]
+            .into_iter()
+            .map(|(id, kind)| json!({
+                "id": id, "chat": CHAT, "sender": OTHER, "kind": kind, "fromMe": false,
+                "ts": 220, "text": "", "status": 2, "media": {}, "album": "header"
+            }))
+            .collect();
+        apply(&archive, json!({"event":"messages", "origin":"live", "messages": rows}));
+        assert!(archive.message(CHAT, "header").unwrap().is_none());
+        let ids = ["z".to_owned(), "a".to_owned(), "m".to_owned()];
+        assert_eq!(archive.forward_album(CHAT, &ids).unwrap().unwrap(), ids);
+        assert!(archive.forward_album(CHAT, &ids[1..2]).unwrap().is_none());
+
+        let mut old = archive.message(CHAT, ID).unwrap().unwrap();
+        old.id = "header".into();
+        old.content = Content::Unsupported { what: "Album".into() };
+        archive.insert_message(&old, None).unwrap();
+        apply(&archive, json!({"event":"forwarded","albums":[{"chat":CHAT,"id":"header"}]}));
+        assert!(archive.message(CHAT, "header").unwrap().is_none());
+        assert_eq!(archive.forward_album(CHAT, &ids).unwrap().unwrap(), ids);
+    }
+
+    #[test]
     fn preview_only_groups_a_complete_protocol_album_in_archive_order() {
         let archive = fixture();
         for (index, (id, kind, parent)) in [

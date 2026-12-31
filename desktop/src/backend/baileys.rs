@@ -1551,6 +1551,9 @@ impl<'a> Worker<'a> {
                 if !complete {
                     messages.remove(0);
                 }
+                // Hide headers from earlier versions even before metadata replay.
+                messages.retain(|row| !matches!(&row.content,
+                    crate::model::Content::Unsupported { what } if what == "Album"));
                 self.ui.emit(Event::Messages {
                     chat,
                     messages,

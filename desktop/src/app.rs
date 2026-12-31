@@ -12454,7 +12454,19 @@ impl App {
                     });
                 }
             }
-            Action::ShowDialog(dialog) => {
+            Action::ShowDialog(mut dialog) => {
+                // A collapsed row may offer a whole album. Explicit checkboxes
+                // take precedence over that expansion. A viewer sends one ID.
+                if let Dialog::Forward { chat, messages } = &mut dialog
+                    && messages.len() > 1
+                    && let Some((selected_chat, checked)) = &self.selection
+                    && selected_chat == chat
+                {
+                    messages.retain(|id| checked.contains(id));
+                    if messages.is_empty() {
+                        return;
+                    }
+                }
                 if !self.dialog_allowed(&dialog) {
                     return;
                 }
@@ -19267,6 +19279,26 @@ mod tests {
             )]
         );
         assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn one_checked_tile_cannot_expand_to_the_album_for_multiple_destinations() {
+        let mut app = app();
+        let (backend, mut commands) = Backend::recording();
+        app.backend = backend;
+        let ctx = egui::Context::default();
+        app.selection = Some(("source".into(), vec!["b".into()]));
+        app.apply(Action::ShowDialog(forward_dialog(&["a", "b", "c"])), &ctx);
+        assert_eq!(app.dialog, Some(forward_dialog(&["b"])));
+        for to in ["first", "second"] {
+            app.chats.push(Chat::new(to.into(), to.into()));
+            app.apply(Action::ToggleForwardRecipient(to.into()), &ctx);
+        }
+        app.apply(Action::ReviewForward, &ctx);
+        app.apply(Action::ConfirmForward, &ctx);
+        assert_eq!(sent_forwards(&mut commands), [(
+            "source".to_owned(), vec!["b".to_owned()], vec!["first".to_owned(), "second".to_owned()]
+        )]);
     }
 
     #[test]
