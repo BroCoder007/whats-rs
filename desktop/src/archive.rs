@@ -468,9 +468,14 @@ fn replaceable(content: &Content) -> bool {
     )
 }
 
+// Earlier bridges archived album metadata as this exact serialized placeholder.
+// Exclude it before LIMIT so it cannot displace a real message in a preview or page.
+const ALBUM_HEADER: &str = r#"{"kind":"unsupported","what":"Album"}"#;
+
 const CHAT_JOIN: &str = "FROM chats c
              LEFT JOIN messages m ON m.chat = c.id AND m.rowid = (
-                 SELECT rowid FROM messages WHERE chat = c.id ORDER BY timestamp DESC, COALESCE(history_order, 9223372036854775807) DESC, rowid DESC LIMIT 1
+                 SELECT rowid FROM messages WHERE chat = c.id AND content <> ?1
+                 ORDER BY timestamp DESC, COALESCE(history_order, 9223372036854775807) DESC, rowid DESC LIMIT 1
              )";
 
 fn chat_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Chat> {
@@ -1573,7 +1578,7 @@ impl Archive {
         let mut statement = self.connection.prepare(&format!(
             "SELECT {CHAT_COLUMNS} {CHAT_JOIN} ORDER BY c.last_activity DESC"
         ))?;
-        let rows = statement.query_map([], chat_from_row)?;
+        let rows = statement.query_map([ALBUM_HEADER], chat_from_row)?;
         let mut chats = rows.collect::<Result<Vec<_>>>()?;
         // Read all assignments once on startup, even for large chat lists.
         let mut labels = self.connection.prepare(
@@ -1596,9 +1601,11 @@ impl Archive {
 
     pub fn chat(&self, id: &str) -> Result<Option<Chat>> {
         let mut statement = self.connection.prepare(&format!(
-            "SELECT {CHAT_COLUMNS} {CHAT_JOIN} WHERE c.id = ?1"
+            "SELECT {CHAT_COLUMNS} {CHAT_JOIN} WHERE c.id = ?2"
         ))?;
-        let mut chat = statement.query_row(params![id], chat_from_row).optional()?;
+        let mut chat = statement
+            .query_row(params![ALBUM_HEADER, id], chat_from_row)
+            .optional()?;
         if let Some(row) = &mut chat {
             row.labels = self.chat_labels(id)?;
         }
@@ -2352,15 +2359,17 @@ impl Archive {
         let mut statement = self.connection.prepare(
             "SELECT id, sender, sender_name, from_me, timestamp, content, status, quoted, reactions, edited, thumbnail, mentions, forwarded, delivered_at, read_at, history_order
              FROM messages
-             WHERE chat = ?1 AND (timestamp < ?2 OR (timestamp = ?2 AND (COALESCE(history_order, 9223372036854775807), rowid) <
+             WHERE chat = ?1 AND content <> ?5
+               AND (timestamp < ?2 OR (timestamp = ?2 AND (COALESCE(history_order, 9223372036854775807), rowid) <
                  (SELECT COALESCE(history_order, 9223372036854775807), rowid
                   FROM messages WHERE chat = ?1 AND id = ?3)))
              ORDER BY timestamp DESC, COALESCE(history_order, 9223372036854775807) DESC, rowid DESC
              LIMIT ?4",
         )?;
         let (before_time, before_id) = before.unwrap_or((i64::MAX, ""));
-        let rows =
-            statement.query_map(params![chat, before_time, before_id, limit as i64], |row| {
+        let rows = statement.query_map(
+            params![chat, before_time, before_id, limit as i64, ALBUM_HEADER],
+            |row| {
                 let content: String = row.get(5)?;
                 let quoted: Option<String> = row.get(7)?;
                 let reactions: String = row.get(8)?;
@@ -2386,7 +2395,8 @@ impl Archive {
                     forwarded: row.get(12)?,
                     thumbnail: row.get(10)?,
                 })
-            })?;
+            },
+        )?;
         let mut messages: Vec<Message> = rows.collect::<Result<_>>()?;
         messages.reverse();
         self.name_quoted_mentions(&mut messages)?;
@@ -8840,6 +8850,48 @@ mod sticker_tests {
 mod media_path_tests {
     use super::*;
     use crate::model::{Content, Delivery, Media, MediaState};
+
+    #[test]
+    fn self_chat_preview_skips_stored_album_headers_before_paging() {
+        let archive = Archive::in_memory().unwrap();
+        let mut photo = picture("photo");
+        photo.from_me = true;
+        photo.status = Delivery::Read;
+        photo.content.media_mut().unwrap().album = Some("parent".into());
+        let chat = &photo.chat;
+        archive.ensure_chat(chat, "Self").unwrap();
+        let mut header = photo.clone();
+        header.id = "parent".into();
+        header.status = Delivery::Sent;
+        header.content = Content::Unsupported { what: "Album".into() };
+
+        // A header can be the only row until media arrives.
+        archive.insert_message(&header, None).unwrap();
+        assert!(archive.chat(chat).unwrap().unwrap().last.is_none());
+        archive.insert_message(&photo, None).unwrap();
+        header.id = "later".into();
+        archive.insert_message(&header, None).unwrap();
+        for row in [
+            archive.chat(chat).unwrap().unwrap(),
+            archive.chats().unwrap().remove(0),
+        ] {
+            let preview = row.last.unwrap();
+            assert_eq!(preview.summary, "Photo");
+            assert!(preview.from_me);
+            assert_eq!(preview.status, Delivery::Read);
+        }
+        let page = archive.messages(chat, None, 1).unwrap();
+        assert_eq!(page[0].id, "photo");
+        assert!(archive.message(chat, "parent").unwrap().is_some());
+
+        header.id = "other".into();
+        header.content = Content::Unsupported { what: "other".into() };
+        archive.insert_message(&header, None).unwrap();
+        assert_eq!(
+            archive.chat(chat).unwrap().unwrap().last.unwrap().summary,
+            "Unsupported message (other)"
+        );
+    }
 
     /// Builds a synthetic archived picture fixture for local-path preservation tests.
     fn picture(id: &str) -> Message {
