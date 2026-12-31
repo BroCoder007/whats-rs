@@ -197,6 +197,9 @@ function convert(content: WAMessageContent | null | undefined, depth: number): B
   if (depth >= 8) return { kind: 'unsupported', text: '' };
   const m = normalizeMessageContent(content);
   if (!m) return undefined;
+  // Scheduled messages arrive encrypted before their reveal key; hide the
+  // placeholder rather than showing the app an unsupported/phone-only row.
+  if (m.conditionalRevealMessage) return undefined;
   if (typeof m.conversation === 'string') return { kind: 'text', text: m.conversation };
   if (m.extendedTextMessage) {
     return withContext({ kind: 'text', text: m.extendedTextMessage.text ?? '' }, m.extendedTextMessage.contextInfo);
@@ -325,8 +328,20 @@ function convert(content: WAMessageContent | null | undefined, depth: number): B
   return { kind: 'unsupported', text: '' };
 }
 
+/** True for an unrevealed scheduled-message placeholder, including nested wrappers. */
+export function scheduledPlaceholder(content: WAMessageContent | null | undefined): boolean {
+  for (let m = content, depth = 0; m && depth < 8; depth++) {
+    if (m.conditionalRevealMessage) return true;
+    m = (m.ephemeralMessage ?? m.viewOnceMessage ?? m.viewOnceMessageV2 ?? m.viewOnceMessageV2Extension
+      ?? m.documentWithCaptionMessage ?? m.editedMessage ?? m.associatedChildMessage
+      ?? m.groupStatusMessage ?? m.groupStatusMessageV2)?.message;
+  }
+  return false;
+}
+
 /** Undefined for messages that are not shown: reactions, edits, key exchange and the like. */
 export function body(content: WAMessageContent | null | undefined): Body | undefined {
+  if (scheduledPlaceholder(content)) return undefined;
   return viewOnce(content) ? { kind: 'viewOnce', text: '' } : convert(content, 0);
 }
 
@@ -404,7 +419,7 @@ export function album(content: WAMessageContent | null | undefined): string | un
 
 /** The small picture and the link card that travel inside a message. */
 export function preview(content: WAMessageContent | null | undefined): { thumb?: string; link?: Link } {
-  if (viewOnce(content)) return {};
+  if (scheduledPlaceholder(content) || viewOnce(content)) return {};
   const m = normalizeMessageContent(content);
   const text = m?.extendedTextMessage;
   const bytes = m?.imageMessage?.jpegThumbnail ?? m?.videoMessage?.jpegThumbnail ?? text?.jpegThumbnail;
@@ -458,7 +473,7 @@ function quotedMentions(context: Context, id: (jid: string) => string, chat: str
 }
 
 export function message(m: WAMessage, chat: string, id: (jid: string) => string, me: string | undefined): Message | undefined {
-  if (!m.key.id || motionChild(m.message) || hdChild(m.message)) return undefined;
+  if (!m.key.id || scheduledPlaceholder(m.message) || motionChild(m.message) || hdChild(m.message)) return undefined;
   let b = body(m.message);
   if (!b) {
     if (m.key.isViewOnce) b = { kind: 'viewOnce', text: '' };

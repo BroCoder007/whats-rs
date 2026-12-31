@@ -2250,6 +2250,21 @@ impl Archive {
             "INSERT INTO messages (chat, id, sender, sender_name, from_me, timestamp, content, status, quoted, reactions, edited, raw, thumbnail, mentions, forwarded, delivered_at, read_at, history_order)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?19)
              ON CONFLICT(chat, id) DO UPDATE SET
+                timestamp = CASE
+                    WHEN json_valid(messages.content) AND (
+                        json_extract(messages.content, '$.kind') = 'unsupported'
+                        OR (json_extract(messages.content, '$.kind') = 'phoneonly'
+                            AND COALESCE(json_extract(messages.content, '$.view_once'), 0) = 0)
+                    ) AND NOT (
+                        json_valid(excluded.content) AND (
+                            json_extract(excluded.content, '$.kind') = 'unsupported'
+                            OR (json_extract(excluded.content, '$.kind') = 'phoneonly'
+                                AND COALESCE(json_extract(excluded.content, '$.view_once'), 0) = 0)
+                        )
+                    )
+                    THEN excluded.timestamp
+                    ELSE messages.timestamp
+                END,
                 history_order = COALESCE(excluded.history_order, messages.history_order),
                 sender_name = COALESCE(excluded.sender_name, sender_name),
                 content = excluded.content,
@@ -2264,8 +2279,36 @@ impl Archive {
                     ELSE excluded.reactions
                 END,
                 edited = excluded.edited,
-                raw = COALESCE(excluded.raw, raw),
-                thumbnail = COALESCE(excluded.thumbnail, thumbnail),
+                raw = CASE
+                    WHEN json_valid(messages.content) AND (
+                        json_extract(messages.content, '$.kind') = 'unsupported'
+                        OR (json_extract(messages.content, '$.kind') = 'phoneonly'
+                            AND COALESCE(json_extract(messages.content, '$.view_once'), 0) = 0)
+                    ) AND NOT (
+                        json_valid(excluded.content) AND (
+                            json_extract(excluded.content, '$.kind') = 'unsupported'
+                            OR (json_extract(excluded.content, '$.kind') = 'phoneonly'
+                                AND COALESCE(json_extract(excluded.content, '$.view_once'), 0) = 0)
+                        )
+                    )
+                    THEN excluded.raw
+                    ELSE COALESCE(excluded.raw, raw)
+                END,
+                thumbnail = CASE
+                    WHEN json_valid(messages.content) AND (
+                        json_extract(messages.content, '$.kind') = 'unsupported'
+                        OR (json_extract(messages.content, '$.kind') = 'phoneonly'
+                            AND COALESCE(json_extract(messages.content, '$.view_once'), 0) = 0)
+                    ) AND NOT (
+                        json_valid(excluded.content) AND (
+                            json_extract(excluded.content, '$.kind') = 'unsupported'
+                            OR (json_extract(excluded.content, '$.kind') = 'phoneonly'
+                                AND COALESCE(json_extract(excluded.content, '$.view_once'), 0) = 0)
+                        )
+                    )
+                    THEN excluded.thumbnail
+                    ELSE COALESCE(excluded.thumbnail, thumbnail)
+                END,
                 mentions = excluded.mentions,
                 forwarded = excluded.forwarded,
                 delivered_at = COALESCE(delivered_at, excluded.delivered_at),
@@ -2765,6 +2808,73 @@ impl Archive {
         }
         transaction.commit()?;
         Ok(deleted > 0)
+    }
+
+    /// Removes a hidden placeholder without a replay barrier so its later real
+    /// message can still be stored at its own time. Unread placeholders are
+    /// removed from the unread count and the chat activity is recomputed.
+    pub fn remove_hidden_message(&self, chat: &str, id: &str) -> Result<bool> {
+        let row = self
+            .connection
+            .query_row(
+                "SELECT content, from_me FROM messages WHERE chat = ?1 AND id = ?2",
+                params![chat, id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?;
+        let Some((content, from_me)) = row else {
+            return Ok(false);
+        };
+        let content: Content = serde_json::from_str(&content)
+            .unwrap_or(Content::Unsupported { what: "unreadable".into() });
+        if !replaceable(&content) {
+            return Ok(false);
+        }
+        let unread_counted = if from_me == 0 {
+            let unread: u32 = self
+                .connection
+                .query_row(
+                    "SELECT unread FROM chats WHERE id = ?1",
+                    params![chat],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            unread > 0
+                && self
+                    .unread_incoming(chat, unread)?
+                    .iter()
+                    .any(|(message, _)| message == id)
+        } else {
+            false
+        };
+        let transaction = Batch::begin(&self.connection)?;
+        transaction.execute(
+            "DELETE FROM messages WHERE chat = ?1 AND id = ?2",
+            params![chat, id],
+        )?;
+        transaction.execute(
+            "DELETE FROM stars WHERE chat = ?1 AND id = ?2",
+            params![chat, id],
+        )?;
+        transaction.execute(
+            "DELETE FROM message_pins WHERE chat = ?1 AND id = ?2",
+            params![chat, id],
+        )?;
+        if unread_counted {
+            transaction.execute(
+                "UPDATE chats SET unread = MAX(unread - 1, 0) WHERE id = ?1 AND unread > 0",
+                params![chat],
+            )?;
+        }
+        transaction.execute(
+            "UPDATE chats SET last_activity = COALESCE(
+                (SELECT MAX(timestamp) FROM messages WHERE chat = ?1), 0)
+             WHERE id = ?1",
+            params![chat],
+        )?;
+        transaction.commit()?;
+        Ok(true)
     }
 
     /// Records intent before sending so interruption cannot lose the deletion.
@@ -7385,6 +7495,96 @@ pub(crate) mod tests {
         assert_eq!(
             range.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
             ["a0", "a1"]
+        );
+    }
+
+    #[test]
+    fn removing_a_hidden_placeholder_leaves_no_barrier_and_lets_the_reveal_in() {
+        let archive = Archive::in_memory().unwrap();
+        let chat = "1@s.whatsapp.net";
+        archive.ensure_chat(chat, "Fixture").unwrap();
+        let mut placeholder = message(chat, "scheduled", 100, false);
+        placeholder.content = Content::PhoneOnly {
+            view_once: false,
+            live_location: false,
+            once: None,
+        };
+        archive.insert_message(&placeholder, None).unwrap();
+        archive.bump_unread(chat).unwrap();
+        assert_eq!(archive.chat(chat).unwrap().unwrap().unread, 1);
+        assert_eq!(
+            archive.chat(chat).unwrap().unwrap().last.unwrap().summary,
+            "Message on your phone"
+        );
+
+        assert!(archive.remove_hidden_message(chat, "scheduled").unwrap());
+        assert!(archive.message(chat, "scheduled").unwrap().is_none());
+        assert!(!archive.message_removed(chat, "scheduled").unwrap());
+        let empty = archive.chat(chat).unwrap().unwrap();
+        assert_eq!(empty.unread, 0);
+        assert!(empty.last.is_none());
+        assert_eq!(empty.last_activity, 0);
+
+        let mut reveal = message(chat, "scheduled", 200, false);
+        reveal.content = Content::text("Revealed");
+        archive.insert_message(&reveal, None).unwrap();
+        let row = archive.message(chat, "scheduled").unwrap().unwrap();
+        assert_eq!(row.timestamp, 200);
+        assert_eq!(row.content.summary(), "Revealed");
+        assert_eq!(
+            archive.chat(chat).unwrap().unwrap().last.unwrap().summary,
+            "Revealed"
+        );
+
+        // An ordinary delete still records a barrier that blocks replay.
+        archive.delete_message(chat, "scheduled").unwrap();
+        assert!(archive.message_removed(chat, "scheduled").unwrap());
+        archive.insert_message(&reveal, None).unwrap();
+        assert!(archive.message(chat, "scheduled").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_real_message_is_never_removed_as_a_hidden_placeholder() {
+        let archive = Archive::in_memory().unwrap();
+        let chat = "1@s.whatsapp.net";
+        archive.ensure_chat(chat, "Fixture").unwrap();
+        archive
+            .insert_message(&message(chat, "real", 100, false), None)
+            .unwrap();
+        assert!(!archive.remove_hidden_message(chat, "real").unwrap());
+        assert!(archive.message(chat, "real").unwrap().is_some());
+    }
+
+    #[test]
+    fn replacing_a_legacy_placeholder_updates_its_time_and_content() {
+        let archive = Archive::in_memory().unwrap();
+        let chat = "1@s.whatsapp.net";
+        archive.ensure_chat(chat, "Fixture").unwrap();
+        let mut placeholder = message(chat, "scheduled", 100, false);
+        placeholder.content = Content::PhoneOnly {
+            view_once: false,
+            live_location: false,
+            once: None,
+        };
+        archive.insert_message(&placeholder, None).unwrap();
+        let mut reveal = message(chat, "scheduled", 250, false);
+        reveal.content = Content::text("Revealed in place");
+        archive.insert_message(&reveal, None).unwrap();
+        let row = archive.message(chat, "scheduled").unwrap().unwrap();
+        assert_eq!(row.timestamp, 250);
+        assert_eq!(row.content.summary(), "Revealed in place");
+        assert_eq!(
+            archive.chat(chat).unwrap().unwrap().last.unwrap().summary,
+            "Revealed in place"
+        );
+        // A later update of a real message keeps its time.
+        let mut update = row.clone();
+        update.timestamp = 300;
+        update.content = Content::text("Updated live location time stays");
+        archive.insert_message(&update, None).unwrap();
+        assert_eq!(
+            archive.message(chat, "scheduled").unwrap().unwrap().timestamp,
+            250
         );
     }
 
