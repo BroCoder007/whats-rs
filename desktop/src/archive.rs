@@ -2251,17 +2251,14 @@ impl Archive {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?19)
              ON CONFLICT(chat, id) DO UPDATE SET
                 timestamp = CASE
-                    WHEN json_valid(messages.content) AND (
-                        json_extract(messages.content, '$.kind') = 'unsupported'
-                        OR (json_extract(messages.content, '$.kind') = 'phoneonly'
-                            AND COALESCE(json_extract(messages.content, '$.view_once'), 0) = 0)
-                    ) AND NOT (
-                        json_valid(excluded.content) AND (
-                            json_extract(excluded.content, '$.kind') = 'unsupported'
-                            OR (json_extract(excluded.content, '$.kind') = 'phoneonly'
-                                AND COALESCE(json_extract(excluded.content, '$.view_once'), 0) = 0)
+                    WHEN json_valid(messages.content)
+                        AND json_extract(messages.content, '$.kind') = 'phoneonly'
+                        AND COALESCE(json_extract(messages.content, '$.view_once'), 0) = 0
+                        AND NOT (
+                            json_valid(excluded.content)
+                            AND json_extract(excluded.content, '$.kind') = 'phoneonly'
+                            AND COALESCE(json_extract(excluded.content, '$.view_once'), 0) = 0
                         )
-                    )
                     THEN excluded.timestamp
                     ELSE messages.timestamp
                 END,
@@ -2280,32 +2277,26 @@ impl Archive {
                 END,
                 edited = excluded.edited,
                 raw = CASE
-                    WHEN json_valid(messages.content) AND (
-                        json_extract(messages.content, '$.kind') = 'unsupported'
-                        OR (json_extract(messages.content, '$.kind') = 'phoneonly'
-                            AND COALESCE(json_extract(messages.content, '$.view_once'), 0) = 0)
-                    ) AND NOT (
-                        json_valid(excluded.content) AND (
-                            json_extract(excluded.content, '$.kind') = 'unsupported'
-                            OR (json_extract(excluded.content, '$.kind') = 'phoneonly'
-                                AND COALESCE(json_extract(excluded.content, '$.view_once'), 0) = 0)
+                    WHEN json_valid(messages.content)
+                        AND json_extract(messages.content, '$.kind') = 'phoneonly'
+                        AND COALESCE(json_extract(messages.content, '$.view_once'), 0) = 0
+                        AND NOT (
+                            json_valid(excluded.content)
+                            AND json_extract(excluded.content, '$.kind') = 'phoneonly'
+                            AND COALESCE(json_extract(excluded.content, '$.view_once'), 0) = 0
                         )
-                    )
                     THEN excluded.raw
                     ELSE COALESCE(excluded.raw, raw)
                 END,
                 thumbnail = CASE
-                    WHEN json_valid(messages.content) AND (
-                        json_extract(messages.content, '$.kind') = 'unsupported'
-                        OR (json_extract(messages.content, '$.kind') = 'phoneonly'
-                            AND COALESCE(json_extract(messages.content, '$.view_once'), 0) = 0)
-                    ) AND NOT (
-                        json_valid(excluded.content) AND (
-                            json_extract(excluded.content, '$.kind') = 'unsupported'
-                            OR (json_extract(excluded.content, '$.kind') = 'phoneonly'
-                                AND COALESCE(json_extract(excluded.content, '$.view_once'), 0) = 0)
+                    WHEN json_valid(messages.content)
+                        AND json_extract(messages.content, '$.kind') = 'phoneonly'
+                        AND COALESCE(json_extract(messages.content, '$.view_once'), 0) = 0
+                        AND NOT (
+                            json_valid(excluded.content)
+                            AND json_extract(excluded.content, '$.kind') = 'phoneonly'
+                            AND COALESCE(json_extract(excluded.content, '$.view_once'), 0) = 0
                         )
-                    )
                     THEN excluded.thumbnail
                     ELSE COALESCE(excluded.thumbnail, thumbnail)
                 END,

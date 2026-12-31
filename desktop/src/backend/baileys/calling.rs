@@ -515,7 +515,13 @@ fn update_call(w: &mut Worker<'_>, info: &Value) {
         let announce = !call.cancelled() && call.stop.is_none();
         finish(w, call, true);
         if announce && let Some(detail) = failure {
-            w.ui.emit(Event::Error(detail));
+            if detail == calls::CALL_CONNECTION_FAILED {
+                w.ui
+                    .emit(Event::Error(calls::CALL_CONNECTION_FAILED.to_owned()));
+            } else {
+                w.ui
+                    .emit(Event::Error(calls::GROUP_CALLS_NEED_CALL_LINK.to_owned()));
+            }
         }
     } else if call.update != previous && call.stop.is_none() && !call.cancelled() {
         let update = call.update.clone();
