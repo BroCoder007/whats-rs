@@ -21265,7 +21265,7 @@ mod tests {
     /// arm).
     #[test]
     fn every_toast_the_worker_writes_is_asked_for_in_its_language() {
-        const PASSED_ON: [&str; 15] = [
+        const PASSED_ON: [&str; 17] = [
             // An error passed on as WhatsApp wrote it.
             "error",
             "error.to_string()",
@@ -21278,7 +21278,9 @@ mod tests {
             "group_refusal_text(self.locale,&refusal)",
             // The window translates these where it receives them.
             "\"This chat already has three pinned messages\".to_owned()",
+            "calls::CALL_CONNECTION_FAILED.to_owned()",
             "calls::CALL_LINKS_OFF.to_owned()",
+            "calls::GROUP_CALLS_NEED_CALL_LINK.to_owned()",
             "\"Unblock this contact to call them.\".into()",
             "\"Unblock this contact to send messages.\".into()",
             "\"Only admins can change disappearing messages.\".to_owned()",
