@@ -3511,7 +3511,9 @@ impl Archive {
     }
 
     /// Advances delivery state, except that `Failed` may replace it. Stores the
-    /// first timestamp for each delivery stage.
+    /// earliest timestamp for each reached stage, and fills a missing timestamp
+    /// even when the ticks already advanced without one (for example, a
+    /// status-only frame followed by the timestamped receipt).
     pub fn set_status(&self, chat: &str, id: &str, status: Delivery, at: i64) -> Result<bool> {
         let rank = status_rank(status);
         let changed = if status == Delivery::Failed {
@@ -3520,12 +3522,17 @@ impl Archive {
                 params![chat, id, rank],
             )?
         } else if let Some(column) = stamp_column(status) {
+            let failed = status_rank(Delivery::Failed);
             self.connection.execute(
                 &format!(
-                    "UPDATE messages SET status = ?3, {column} = COALESCE({column}, ?4)
-                     WHERE chat = ?1 AND id = ?2 AND status < ?3"
+                    "UPDATE messages SET status = MAX(status, ?3),
+                         {column} = CASE WHEN {column} IS NULL OR {column} > ?4 THEN ?4
+                                         ELSE {column} END
+                     WHERE chat = ?1 AND id = ?2
+                       AND status <> ?5
+                       AND (status < ?3 OR {column} IS NULL OR {column} > ?4)"
                 ),
-                params![chat, id, rank, at],
+                params![chat, id, rank, at, failed],
             )?
         } else {
             self.connection.execute(
@@ -6948,15 +6955,21 @@ pub(crate) mod tests {
                 .set_status(chat, "m1", Delivery::Read, 500)
                 .expect("status")
         );
+        // A receipt can still date the delivery stage after the ticks moved on.
         assert!(
-            !archive
+            archive
                 .set_status(chat, "m1", Delivery::Delivered, 600)
                 .expect("status")
         );
         let stored = archive.message(chat, "m1").expect("read").expect("exists");
         assert_eq!(stored.status, Delivery::Read);
         assert_eq!(stored.read_at, Some(500));
-        assert_eq!(stored.delivered_at, None);
+        assert_eq!(stored.delivered_at, Some(600));
+        assert!(
+            !archive
+                .set_status(chat, "m1", Delivery::Delivered, 600)
+                .expect("status")
+        );
         // History replay must not lower an existing Read state.
         archive
             .insert_message(&message(chat, "m1", 100, true), None)
@@ -6974,6 +6987,117 @@ pub(crate) mod tests {
                 .set_status(chat, "m1", Delivery::Failed, 700)
                 .expect("status")
         );
+    }
+
+    #[test]
+    fn status_timestamps_fill_without_regressing_and_keep_the_earliest() {
+        let archive = Archive::in_memory().expect("opens");
+        let chat = "1@s.whatsapp.net";
+        archive.ensure_chat(chat, "A").expect("chat");
+        archive
+            .insert_message(&message(chat, "m1", 100, true), None)
+            .expect("insert");
+        // Ticks can be advanced by a status-only frame with no time to store.
+        assert!(
+            archive
+                .set_status(chat, "m1", Delivery::Delivered, 500)
+                .expect("status")
+        );
+        assert!(
+            archive
+                .set_status(chat, "m1", Delivery::Read, 500)
+                .expect("status")
+        );
+        let stored = archive.message(chat, "m1").expect("read").expect("exists");
+        assert_eq!(stored.status, Delivery::Read);
+        assert_eq!(stored.delivered_at, Some(500));
+        assert_eq!(stored.read_at, Some(500));
+        // Idempotent: the same times change nothing.
+        assert!(
+            !archive
+                .set_status(chat, "m1", Delivery::Delivered, 500)
+                .expect("status")
+        );
+        assert!(
+            !archive
+                .set_status(chat, "m1", Delivery::Read, 500)
+                .expect("status")
+        );
+        // An earlier receipt time wins for its stage without lowering the status.
+        assert!(
+            archive
+                .set_status(chat, "m1", Delivery::Delivered, 400)
+                .expect("status")
+        );
+        assert!(
+            archive
+                .set_status(chat, "m1", Delivery::Read, 450)
+                .expect("status")
+        );
+        let stored = archive.message(chat, "m1").expect("read").expect("exists");
+        assert_eq!(stored.status, Delivery::Read);
+        assert_eq!(stored.delivered_at, Some(400));
+        assert_eq!(stored.read_at, Some(450));
+        // Later duplicates cannot move an earlier time forward.
+        assert!(
+            !archive
+                .set_status(chat, "m1", Delivery::Delivered, 800)
+                .expect("status")
+        );
+        assert!(
+            !archive
+                .set_status(chat, "m1", Delivery::Read, 800)
+                .expect("status")
+        );
+        let stored = archive.message(chat, "m1").expect("read").expect("exists");
+        assert_eq!(stored.delivered_at, Some(400));
+        assert_eq!(stored.read_at, Some(450));
+    }
+
+    #[test]
+    fn status_timestamp_backfill_starts_from_a_status_only_row() {
+        let archive = Archive::in_memory().expect("opens");
+        let chat = "1@s.whatsapp.net";
+        archive.ensure_chat(chat, "A").expect("chat");
+        let mut row = message(chat, "m1", 100, true);
+        row.status = Delivery::Read;
+        archive.insert_message(&row, None).expect("insert");
+        // A status-only frame leaves the receipts' times unknown.
+        let stored = archive.message(chat, "m1").expect("read").expect("exists");
+        assert_eq!(stored.status, Delivery::Read);
+        assert_eq!(stored.delivered_at, None);
+        assert_eq!(stored.read_at, None);
+        // The later timestamped receipt fills both without changing the status.
+        assert!(
+            archive
+                .set_status(chat, "m1", Delivery::Delivered, 110)
+                .expect("status")
+        );
+        assert!(
+            archive
+                .set_status(chat, "m1", Delivery::Read, 120)
+                .expect("status")
+        );
+        let stored = archive.message(chat, "m1").expect("read").expect("exists");
+        assert_eq!(stored.status, Delivery::Read);
+        assert_eq!(stored.delivered_at, Some(110));
+        assert_eq!(stored.read_at, Some(120));
+        // Failure stays terminal and does not acquire delivery times.
+        let mut failed = message(chat, "failed", 100, true);
+        failed.status = Delivery::Failed;
+        archive.insert_message(&failed, None).expect("insert");
+        assert!(
+            !archive
+                .set_status(chat, "failed", Delivery::Read, 140)
+                .expect("status")
+        );
+        let stored = archive
+            .message(chat, "failed")
+            .expect("read")
+            .expect("exists");
+        assert_eq!(stored.status, Delivery::Failed);
+        assert_eq!(stored.delivered_at, None);
+        assert_eq!(stored.read_at, None);
     }
 
     #[test]

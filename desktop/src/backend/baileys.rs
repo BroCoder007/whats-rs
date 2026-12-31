@@ -3451,6 +3451,117 @@ mod tests {
     }
 
     #[test]
+    fn direct_status_frames_before_receipts_frame_keep_receipt_times() {
+        let archive = Archive::in_memory().unwrap();
+        persist(
+            &archive,
+            &json!({
+                "event": "messages", "origin": "live",
+                "messages": [{ "chat": CHAT, "id": "sent", "fromMe": true,
+                               "kind": "text", "text": "Fixture", "status": 2, "ts": 10 }],
+            }),
+        )
+        .unwrap();
+        // The bridge sends status-only frames before the timestamped receipt.
+        persist(
+            &archive,
+            &json!({"event": "status", "updates": [{"chat": CHAT, "id": "sent", "status": 3}]}),
+        )
+        .unwrap();
+        persist(
+            &archive,
+            &json!({"event": "status", "updates": [{"chat": CHAT, "id": "sent", "status": 4}]}),
+        )
+        .unwrap();
+        let row = archive.message(CHAT, "sent").unwrap().unwrap();
+        assert_eq!(row.status, Delivery::Read);
+        assert_eq!(row.delivered_at, None, "a status frame has no receipt time");
+        assert_eq!(row.read_at, None);
+        let events = persist(
+            &archive,
+            &json!({
+                "event": "receipts",
+                "updates": [{ "chat": CHAT, "id": "sent", "person": CHAT,
+                              "delivered": 11, "read": 12 }],
+            }),
+        )
+        .unwrap();
+        let row = archive.message(CHAT, "sent").unwrap().unwrap();
+        assert_eq!(row.status, Delivery::Read);
+        assert_eq!(row.delivered_at, Some(11));
+        assert_eq!(row.read_at, Some(12));
+        assert!(
+            matches!(
+                events.as_slice(),
+                [Event::MessageUpdated(message), Event::ChatUpdated(_)]
+                    if message.delivered_at == Some(11) && message.read_at == Some(12)
+            ),
+            "the timestamps must reach an open Message info: {events:?}"
+        );
+        let again = persist(
+            &archive,
+            &json!({
+                "event": "receipts",
+                "updates": [{ "chat": CHAT, "id": "sent", "person": CHAT,
+                              "delivered": 11, "read": 12 }],
+            }),
+        )
+        .unwrap();
+        assert!(again.is_empty());
+    }
+
+    #[test]
+    fn direct_receipts_frame_before_status_frames_keeps_receipt_times() {
+        let archive = Archive::in_memory().unwrap();
+        persist(
+            &archive,
+            &json!({
+                "event": "messages", "origin": "live",
+                "messages": [{ "chat": CHAT, "id": "sent", "fromMe": true,
+                               "kind": "text", "text": "Fixture", "status": 2, "ts": 10 }],
+            }),
+        )
+        .unwrap();
+        let events = persist(
+            &archive,
+            &json!({
+                "event": "receipts",
+                "updates": [{ "chat": CHAT, "id": "sent", "person": CHAT,
+                              "delivered": 11, "read": 12 }],
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [Event::MessageUpdated(message), Event::ChatUpdated(_)]
+                if message.status == Delivery::Read
+                    && message.delivered_at == Some(11)
+                    && message.read_at == Some(12)
+        ));
+        // Later status-only frames cannot regress the ticks or lose the times.
+        assert!(
+            persist(
+                &archive,
+                &json!({"event": "status", "updates": [{"chat": CHAT, "id": "sent", "status": 3}]}),
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            persist(
+                &archive,
+                &json!({"event": "status", "updates": [{"chat": CHAT, "id": "sent", "status": 4}]}),
+            )
+            .unwrap()
+            .is_empty()
+        );
+        let row = archive.message(CHAT, "sent").unwrap().unwrap();
+        assert_eq!(row.status, Delivery::Read);
+        assert_eq!(row.delivered_at, Some(11));
+        assert_eq!(row.read_at, Some(12));
+    }
+
+    #[test]
     fn group_receipt_frames_merge_in_one_archive_snapshot() {
         let archive = Archive::in_memory().unwrap();
         let group = "10000000@g.us";
