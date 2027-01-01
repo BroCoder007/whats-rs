@@ -149,6 +149,26 @@ fn groups_for_app(app: &App) -> Vec<Group> {
     groups
 }
 
+fn sections(app: &App) -> (Vec<Group>, Vec<Group>) {
+    let muted = &app.account().settings.muted_status_senders;
+    let groups = groups_for_app(app);
+    if muted.is_empty() {
+        return (groups, Vec::new());
+    }
+    groups
+        .into_iter()
+        .partition(|group| group.ours() || !muted.contains(&group.sender))
+}
+
+fn toggle_status_mute(app: &mut App, sender: &str) {
+    let account = app.account_mut();
+    let muted = &mut account.settings.muted_status_senders;
+    if !muted.remove(sender) {
+        muted.insert(sender.to_owned());
+    }
+    account.mark_settings_dirty();
+}
+
 /// Stable id of a poster's row, for tests.
 pub fn row_id(sender: &str) -> egui::Id {
     egui::Id::unique(("status-row", sender))
@@ -158,7 +178,7 @@ pub fn row_id(sender: &str) -> egui::Id {
 pub fn list(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     schedule_expiry(ui.ctx(), &app.statuses);
-    let groups = groups_for_app(app);
+    let (groups, muted) = sections(app);
     let mut actions = Vec::new();
     // The rows start right under the header, as the chat header's line.
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -167,7 +187,7 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            if groups.is_empty() {
+            if groups.is_empty() && muted.is_empty() {
                 let (title, body) = if app.statuses_loaded {
                     (
                         gettext(app.locale, "No updates"),
@@ -197,6 +217,16 @@ pub fn list(app: &mut App, ui: &mut egui::Ui) {
             }
             for group in &groups {
                 row(app, ui, group, &mut actions);
+            }
+            if !muted.is_empty() {
+                egui::CollapsingHeader::new(gettext(app.locale, "Muted").into_owned())
+                    .id_salt(("muted-statuses", app.account().id.clone()))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        for group in &muted {
+                            row(app, ui, group, &mut actions);
+                        }
+                    });
             }
         });
     app.actions.extend(actions);
@@ -252,6 +282,21 @@ fn row_ltr(app: &mut App, ui: &mut egui::Ui, group: &Group, actions: &mut Vec<Ac
             spoken.as_str(),
         )
     });
+    if !group.ours() {
+        fastframe_ui::Menu::new()
+            .id(response.id.with("popup"))
+            .show_context(&response, |menu| {
+                let muted = &app.account().settings.muted_status_senders;
+                let label = if muted.contains(&group.sender) {
+                    gettext(locale, "Unmute")
+                } else {
+                    gettext(locale, "Mute")
+                };
+                if super::menu::item(menu, None, &label) {
+                    toggle_status_mute(app, &group.sender);
+                }
+            });
+    }
     if response.clicked() {
         actions.push(Action::OpenStatusSender(group.sender.clone()));
     }
@@ -1271,6 +1316,51 @@ mod tests {
             .insert(saved.into(), contact(saved, Some("New name")));
         assert_eq!(title(&app, saved), "New name");
         assert_eq!(app.statuses[0].sender_name.as_deref(), Some("Profile name"));
+    }
+
+    #[test]
+    fn status_mutes_survive_replay_and_unmute_without_waiting_for_new_posts() {
+        use crate::backend::Event;
+        use crate::model::Chat;
+        use crate::settings::AccountSettings;
+
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _commands) = App::headless(
+            crate::paths::AppDirs::under(directory.path()),
+            crate::settings::Settings::default(),
+        );
+        let now = crate::util::now();
+        let ada = "12025550101@s.whatsapp.net";
+        let bob = "12025550102@s.whatsapp.net";
+        let mut chat = Chat::new(bob.into(), "Bob".into());
+        chat.muted_until = Some(0);
+        app.chats.push(chat);
+        let posts = vec![status("a", ada, now, false), status("b", bob, now, false)];
+        app.apply_backend_event(Event::Statuses(posts.clone()), true);
+        assert_eq!(sections(&app).0.len(), 2);
+        toggle_status_mute(&mut app, ada);
+        let (regular, muted) = sections(&app);
+        assert_eq!(regular.len(), 1);
+        assert_eq!(regular[0].sender, bob);
+        assert_eq!(muted.len(), 1);
+        assert_eq!(muted[0].sender, ada);
+
+        let path = directory.path().join("account.json");
+        app.account().settings.save(&path).unwrap();
+        app.account_mut().settings = AccountSettings::default();
+        assert!(sections(&app).1.is_empty());
+        app.account_mut().settings = AccountSettings::load(&path);
+        app.apply_backend_event(Event::Statuses(Vec::new()), false);
+        let mut replay = posts;
+        replay.push(status("new", ada, now, false));
+        app.apply_backend_event(Event::Statuses(replay), false);
+        assert_eq!(sections(&app).1[0].statuses.len(), 2);
+
+        toggle_status_mute(&mut app, ada);
+        let (regular, muted) = sections(&app);
+        assert!(muted.is_empty());
+        assert_eq!(regular.len(), 2);
+        assert!(app.chats.last().unwrap().muted(now));
     }
 
     #[test]

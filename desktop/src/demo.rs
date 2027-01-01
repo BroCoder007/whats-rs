@@ -3708,9 +3708,15 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
             // post, a picture, a picture that failed to download and a video,
             // and the composer for a new status.
             "updates" | "updates-viewer" | "updates-picture" | "updates-retry"
-            | "updates-video" | "updates-composer" | "updates-rtl" => {
+            | "updates-video" | "updates-composer" | "updates-rtl" | "updates-muted" => {
                 statuses_sample(app);
                 match part {
+                    "updates-muted" => {
+                        app.account_mut()
+                            .settings
+                            .muted_status_senders
+                            .insert(SAMPLES[0].id.to_owned());
+                    }
                     "updates-viewer" => {
                         app.status_viewer = Some(SAMPLES[0].id.to_owned());
                         app.status_index = 1;
@@ -14376,6 +14382,15 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert_eq!(app.video_status.as_deref(), Some("status-yael"));
+    }
+
+    #[test]
+    fn updates_collapse_muted_posters_but_keep_other_rows_visible() {
+        let (ctx, drawn) = painted_texts("updates-muted");
+        let row = |index: usize| ctx.read_response(crate::ui::updates::row_id(SAMPLES[index].id));
+        assert!(row(0).is_none());
+        assert!(row(2).is_some());
+        assert!(drawn.iter().any(|(text, _)| text == "Muted"));
     }
 
     /// A poster's row in Updates puts its picture, name and the line under
